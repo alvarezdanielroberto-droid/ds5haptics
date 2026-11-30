@@ -1550,6 +1550,7 @@ static int cmdVirtual(const Options& opt) {
     // Lector del mando real por Bluetooth (se reconecta solo si el mando se va y vuelve)
     std::atomic<unsigned> inputs{0};
     std::atomic<ds5ui::Tray*> trayPtr{nullptr};   // para que el botón de micrófono abra las estadísticas
+    std::atomic<DWORD> lastPlayMs{0};             // última vez que el jugador usó el mando (modo automático)
     std::atomic<unsigned> shakeRequests{0};
     std::thread btThread([&] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -1618,6 +1619,7 @@ static int cmdVirtual(const Options& opt) {
                 // Gestos: el botón de micrófono muestra las estadísticas (el juego también lo recibe);
                 // agitar el mando cambia de modo (lo resuelve el hilo principal)
                 ds5::Gestures::Events ge = gestures.feed(usb, GetTickCount());
+                if (ge.playing) lastPlayMs = GetTickCount();
                 if (ge.micPressed && micStatsOn) {
                     if (ds5ui::Tray* tp = trayPtr.load()) tp->toggleStats();
                 }
@@ -2066,7 +2068,7 @@ static int cmdVirtual(const Options& opt) {
     DWORD lastDsActivity = 0;                 // última vez que alguien usó el DualSense virtual
     unsigned lastDsCount = vds.outputs() + vds.featureRequests();
     bool autoWatching = false;                // esperando a ver si el juego usa el DualSense
-    DWORD autoSince = 0;
+    DWORD autoSince = 0, autoTick = 0, autoPlayedMs = 0;   // autoPlayedMs: tiempo usando el mando desde entonces
     int autoOverride = -1;                    // modo decidido automáticamente para el juego actual
     DWORD kAutoWaitMs = 50000;                // espera_automatico (se toma del ini)
     std::map<std::string, bool> usedDualSense;   // juegos que en esta sesión usaron el DualSense
@@ -2277,8 +2279,10 @@ static int cmdVirtual(const Options& opt) {
                     if (usedSinceStart) usedDualSense[ds5::ProfileSet::baseName(fg)] = true;
                     else if (dsSinceStart) {
                         autoWatching = true;
-                        autoSince = nowA;
-                        std::printf(tr("Juego sin perfil: miro %u s si usa el DualSense; si no, paso a modo %s.\n", "Game without a profile: watching for %u s whether it uses the DualSense; if not, switching to %s mode.\n"),
+                        autoSince = autoTick = nowA;
+                        autoPlayedMs = 0;
+                        std::printf(tr("Juego sin perfil: miro si usa el DualSense mientras jugás (%u s usando el mando; las cargas no cuentan). Si no, paso a modo %s.\n",
+                                       "Game without a profile: watching whether it uses the DualSense while you play (%u s of controller use; loading screens don't count). If not, switching to %s mode.\n"),
                                     unsigned(kAutoWaitMs / 1000), ds5::padModeName(profiles.autoMode));
                     }
                 }
@@ -2291,18 +2295,23 @@ static int cmdVirtual(const Options& opt) {
         }
         if (autoWatching) {
             DWORD nowA = GetTickCount();
+            // Solo cuenta el tiempo en que el jugador usa el mando: la primera vez muchos juegos
+            // compilan shaders o cargan un buen rato antes de abrir el mando, y eso no es "no usar
+            // el DualSense"
+            if (nowA - lastPlayMs.load() < 1500) autoPlayedMs += nowA - autoTick;
+            autoTick = nowA;
             if (lastDsActivity && lastDsActivity >= autoSince) {
                 autoWatching = false;
                 usedDualSense[ds5::ProfileSet::baseName(currentGame)] = true;
                 std::printf(tr("\n%s usa el DualSense: queda en modo PS5.\n", "\n%s uses the DualSense: staying in PS5 mode.\n"), currentGame.c_str());
-            } else if (nowA - autoSince >= kAutoWaitMs && !usesGamepadApi(currentPid)) {
+            } else if (autoPlayedMs >= kAutoWaitMs && !usesGamepadApi(currentPid)) {
                 autoWatching = false;
                 std::printf(tr("\n%s no usa mandos: no cambio nada.\n", "\n%s does not use controllers: nothing changed.\n"), currentGame.c_str());
-            } else if (nowA - autoSince >= kAutoWaitMs) {
+            } else if (autoPlayedMs >= kAutoWaitMs) {
                 autoWatching = false;
                 autoOverride = profiles.autoMode == ds5::kModePs4 ? ds5::kModePs4 : ds5::kModeXbox;
-                std::printf(tra("\n%s no usó el DualSense en %u s: paso a modo %s", "\n%s did not use the DualSense in %u s: switching to %s mode",
-                                "\n%s no banca el DualSense (%u s sin usarlo): lo hacemos pasar por un mando %s"), currentGame.c_str(),
+                std::printf(tra("\n%s no usó el DualSense en %u s de juego: paso a modo %s", "\n%s did not use the DualSense in %u s of play: switching to %s mode",
+                                "\n%s no banca el DualSense (%u s jugando sin usarlo): lo hacemos pasar por un mando %s"), currentGame.c_str(),
                             unsigned(kAutoWaitMs / 1000), ds5::padModeName(autoOverride));
                 if (appendIni(ds5::autoProfileBlock(currentGame, autoOverride))) {
                     std::printf(tr(" y lo anoto en ds5haptics.ini como [%s].\n", " and saving it in ds5haptics.ini as [%s].\n"),

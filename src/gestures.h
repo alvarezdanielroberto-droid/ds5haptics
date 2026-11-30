@@ -21,6 +21,7 @@ public:
     struct Events {
         bool micPressed = false;  // el botón de micrófono se acaba de apretar
         bool shaken = false;      // se agitó el mando
+        bool playing = false;     // el jugador está usando el mando (botones, palancas o gatillos)
     };
 
     // Llamar al (re)conectar: durante un rato no se cuentan los botones
@@ -40,6 +41,15 @@ public:
         bool mic = (usb[10] & 0x04) != 0;
         if (mic && !micDown_ && int32_t(nowMs - ignoreUntil_) >= 0) ev.micPressed = true;
         micDown_ = mic;
+
+        // ---- ¿está jugando? algún botón apretado, una palanca movida o un gatillo apretado ----
+        {
+            auto off = [](uint8_t v) { return v > 128 ? v - 128 : 128 - v; };
+            const bool sticks = off(usb[1]) > 48 || off(usb[2]) > 48 || off(usb[3]) > 48 || off(usb[4]) > 48;
+            const bool trig = usb[5] > 40 || usb[6] > 40;
+            const bool buttons = (usb[8] & 0xF0) || (usb[8] & 0x0F) != 8 || usb[9] || (usb[10] & 0x03);
+            ev.playing = sticks || trig || buttons;
+        }
 
         // ---- sacudida: varios picos de aceleración fuertes, en sentidos alternados, en poco tiempo ----
         float ax = s16(usb + 22) / kPerG, ay = s16(usb + 24) / kPerG, az = s16(usb + 26) / kPerG;

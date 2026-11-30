@@ -18,6 +18,31 @@ static void setAccel(uint8_t* u, float gx, float gy, float gz) {
 }
 
 int main() {
+    // ---------------- ¿está jugando? ----------------
+    {
+        ds5::Gestures g;
+        uint8_t u[64] = {};
+        u[0] = 0x01;
+        u[1] = u[2] = u[3] = u[4] = 128;   // palancas al centro
+        u[8] = 0x08;                        // cruceta sin apretar
+        CHECK(!g.feed(u, 10).playing, "mando quieto: no está jugando");
+        u[3] = 128 + 30;
+        CHECK(!g.feed(u, 20).playing, "palanca apenas movida (zona muerta): no cuenta");
+        u[3] = 250;
+        CHECK(g.feed(u, 30).playing, "palanca movida: está jugando");
+        u[3] = 128;
+        u[8] = 0x28;                        // cruz
+        CHECK(g.feed(u, 40).playing, "botón apretado");
+        u[8] = 0x02;                        // cruceta a la derecha
+        CHECK(g.feed(u, 50).playing, "cruceta");
+        u[8] = 0x08;
+        u[6] = 200;
+        CHECK(g.feed(u, 60).playing, "gatillo R2");
+        u[6] = 0;
+        u[10] = 0x04;                       // solo el botón de micrófono
+        CHECK(!g.feed(u, 70).playing, "el botón de micrófono no cuenta como jugar");
+    }
+
     // ---------------- botón de micrófono ----------------
     {
         ds5::Gestures g;

@@ -88,8 +88,10 @@ Windows and forwards everything the game sends to the real controller over Bluet
   Changes apply on save, no restart needed.
 - **Games without DualSense support** are detected automatically and switched to Xbox mode
   (the first time, the game may need a restart). When the game closes, PS5 mode comes back.
-  With `auto_mode = ps4` they switch to PS4 mode instead. ds5haptics waits 50 seconds before
-  deciding (`auto_wait`).
+  With `auto_mode = ps4` they switch to PS4 mode instead. ds5haptics decides after 50 seconds
+  of you actually using the controller (`auto_wait`), so loading screens and shader compilation on
+  the first run don't count. If a game ended up in the wrong mode, shake the controller until it's
+  right, or change its `mode` in `ds5haptics.ini`.
 - **Shake the controller** hard to switch mode: Xbox → PS4 → PS5. The spoken notice tells you the
   new mode, and it's saved in that game's profile. Off with `shake = no`.
 - **Simulated haptics** (PS4/Xbox mode): on/off with `simulated_haptics`, and `sensitivity = 1` to `10`
@@ -225,8 +227,10 @@ y el parlante, en PC, solo funcionan por cable. ds5haptics crea en Windows un **
   Los cambios se aplican al guardar, sin reiniciar nada.
 - **Juegos sin soporte de DualSense:** el programa lo detecta solo y pasa a modo Xbox
   (la primera vez puede hacer falta reiniciar el juego). Al cerrar el juego vuelve a modo PS5.
-  Con `modo_automatico = ps4` pasan a modo PS4. ds5haptics espera 50 segundos antes de decidir
-  (`espera_automatico`).
+  Con `modo_automatico = ps4` pasan a modo PS4. ds5haptics decide después de 50 segundos
+  de estar usando el mando (`espera_automatico`): las cargas y la compilación de shaders de la primera
+  vez no cuentan. Si un juego quedó en el modo equivocado, agitá el mando hasta el modo correcto o
+  cambiá su `modo` en `ds5haptics.ini`.
 - **Agitá el mando** con fuerza para cambiar de modo: Xbox → PS4 → PS5. El aviso hablado te dice el
   modo nuevo, y queda anotado en el perfil del juego. Se apaga con `agitar = no`.
 - **Háptica simulada** (modo PS4/Xbox): se activa o apaga con `haptica_simulada`, y
