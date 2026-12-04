@@ -2142,6 +2142,11 @@ static int cmdVirtual(const Options& opt) {
     double aiMsSum = 0, aiMsMax = 0, aiAudioMs = 0;
     unsigned aiDrops0 = 0, aiShort0 = 0;
     DWORD aiLogAt = 0;
+    int aiKeep = 2;                      // bloques de 512 que deja la cola al recortar
+    unsigned aiShortSeen = 0;
+    DWORD aiCalmSince = 0;
+    double aiBufSum = 0;
+    unsigned aiBufN = 0;
     std::vector<float> aiMono, aiOut, aiEff, aiFull, aiEffTmp, aiFrameIn;
     ds5::EffectsSeparator effSep;
     ds5::EffectsLeveler effLevel;
@@ -2242,17 +2247,34 @@ static int cmdVirtual(const Options& opt) {
                     if (fx) v = std::tanh(v + effLevel.run(aiFull[i], aiEff[i]));
                     simSpk[2 * i] = simSpk[2 * i + 1] = v;
                 }
-                // Más margen que el parlante normal (~64 ms): la IA entrega a tirones
-                speakerFifo.push(simSpk.data(), aiOut.size(), 6, 3);
+                // Cola del parlante lo más corta posible: arranca con 2 bloques (~21 ms) y se
+                // agranda sola si al parlante le llega a faltar sonido (máx. 4, ~43 ms)
+                speakerFifo.push(simSpk.data(), aiOut.size(), size_t(aiKeep) + 1, size_t(aiKeep));
+                aiBufSum += double(speakerFifo.frames()) / 48.0;
+                ++aiBufN;
             }
             const DWORD now = GetTickCount();
+            // Ajuste de la cola: si faltó sonido, un bloque más; 30 s sin faltantes, uno menos
+            if (!aiCalmSince) aiCalmSince = now;
+            const unsigned shortNow = aiShort;
+            if (shortNow - aiShortSeen >= 2) {
+                aiShortSeen = shortNow;
+                aiKeep = std::min(aiKeep + 1, 4);
+                aiCalmSince = now;
+            } else if (now - aiCalmSince > 30000) {
+                aiShortSeen = shortNow;
+                aiKeep = std::max(aiKeep - 1, 1);
+                aiCalmSince = now;
+            }
             if (!aiLogAt) aiLogAt = now;
             if (now - aiLogAt >= 20000 && aiAudioMs > 0) {
                 const unsigned drops = speakerFifo.drops(), shorts = aiShort;
                 std::lock_guard<std::mutex> lg(logMu);
-                std::printf(tr("\nVoces con IA: usa el %.0f%% de un núcleo (cuadro de 10 ms: máx %.1f ms); descartes %u, faltantes %u.\n",
-                               "\nAI voices: uses %.0f%% of a core (10 ms frame: max %.1f ms); drops %u, gaps %u.\n"),
-                            aiMsSum / aiAudioMs * 100.0, aiMsMax, drops - aiDrops0, shorts - aiShort0);
+                std::printf(tr("\nVoces con IA: usa el %.0f%% de un núcleo (cuadro de 10 ms: máx %.1f ms); cola del parlante %.0f ms; descartes %u, faltantes %u.\n",
+                               "\nAI voices: uses %.0f%% of a core (10 ms frame: max %.1f ms); speaker queue %.0f ms; drops %u, gaps %u.\n"),
+                            aiMsSum / aiAudioMs * 100.0, aiMsMax, aiBufN ? aiBufSum / aiBufN : 0.0, drops - aiDrops0, shorts - aiShort0);
+                aiBufSum = 0;
+                aiBufN = 0;
                 std::fflush(stdout);
                 aiDrops0 = drops, aiShort0 = shorts;
                 aiMsSum = aiMsMax = aiAudioMs = 0;

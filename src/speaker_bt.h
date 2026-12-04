@@ -141,6 +141,8 @@ public:
     }
     void clear() { std::lock_guard<std::mutex> lk(mu_); buf_.clear(); }
     unsigned drops() const { return drops_; }
+    // Sonido esperando en la cola, en frames (para medir la demora)
+    size_t frames() { std::lock_guard<std::mutex> lk(mu_); return buf_.size() / 2; }
 
 private:
     std::mutex mu_;

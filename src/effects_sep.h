@@ -88,8 +88,8 @@ private:
             for (size_t j = a; j < b; ++j) tmp_[j - a] = mag_[j];
             std::nth_element(tmp_.begin(), tmp_.begin() + (b - a) / 2, tmp_.begin() + (b - a));
             const float p = tmp_[(b - a) / 2];
-            // Máscara suave (Wiener), un poco más estricta con lo sostenido
-            const float p2 = p * p, h2 = 1.5f * h * h;
+            // Máscara suave (Wiener), más estricta con lo sostenido (así no se cuela la música)
+            const float p2 = p * p, h2 = 3.0f * h * h;
             const float m = p2 + h2 > 1e-12f ? p2 / (p2 + h2) : 0.0f;
             spec_[k] *= m;
             if (k > 0 && k < kN / 2) spec_[kN - k] = std::conj(spec_[k]);
@@ -156,7 +156,7 @@ private:
     static constexpr float kTarget = 0.35f;
     static constexpr float kRefMin = 0.02f;       // amplificación máxima ~17x
     static constexpr float kFloor = 0.002f;
-    static constexpr float kRatio = 0.08f;        // el golpe tiene que ser >8 % del nivel general
+    static constexpr float kRatio = 0.12f;        // el golpe tiene que ser >12 % del nivel general
     static constexpr float kAvg = 0.0007f;        // ~30 ms
     static constexpr float kAtk = 0.00007f;       // ~0,3 s
     static constexpr float kRel = 0.999993f;      // ~3 s
