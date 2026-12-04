@@ -64,6 +64,7 @@ extern "C" {
 #include "voice_queue.h"
 #include "gestures.h"
 #include "sim_fx.h"
+#include "voice_ai.h"
 #include "process_capture.h"
 #include "dsx_protocol.h"
 #include "dsx_udp.h"
@@ -954,7 +955,8 @@ static void ensureIni() {
         const bool need4 = low.find("restaurar_audio") == std::string::npos && low.find("restore_audio") == std::string::npos;
         const bool need5 = low.find("espera_automatico") == std::string::npos && low.find("auto_wait") == std::string::npos;
         const bool need6 = low.find("ahorro_bateria") == std::string::npos && low.find("battery_saver") == std::string::npos;
-        if (!need1 && !need2 && !need3 && !need4 && !need5 && !need6) return;
+        const bool need7 = low.find("voces_ia") == std::string::npos && low.find("ai_voices") == std::string::npos;
+        if (!need1 && !need2 && !need3 && !need4 && !need5 && !need6 && !need7) return;
         if (FILE* a = _wfopen(p.c_str(), L"ab")) {
             if (need1) std::fputs(ds5::kIniUpgradeBlock, a);
             if (need2) std::fputs(ds5::kIniUpgradeBlock2, a);
@@ -962,6 +964,7 @@ static void ensureIni() {
             if (need4) std::fputs(ds5::kIniUpgradeBlock4, a);
             if (need5) std::fputs(ds5::kIniUpgradeBlock5, a);
             if (need6) std::fputs(ds5::kIniUpgradeBlock6, a);
+            if (need7) std::fputs(ds5::kIniUpgradeBlock7, a);
             std::fclose(a);
         }
         return;
@@ -1416,6 +1419,7 @@ static int cmdVirtual(const Options& opt) {
     // Modo Xbox/PS4: háptica y parlante simulados a partir del sonido del juego
     ds5::SimFx simFx;
     std::atomic<bool> simActive{false}, simHapOn{true}, simSpkOn{false}, simVoices{false};
+    std::atomic<bool> voicesAiOn{false};      // voces_ia (experimental)
     std::atomic<bool> fastSim{false};         // haptica_rapida (experimental)
     // Bytes de háptica por reporte 0x32. Con menos de 64 el mando no rellena: reproduce el
     // reporte completo con ceros y suena un zumbido intermitente (probado). Quedan 64.
@@ -2092,6 +2096,7 @@ static int cmdVirtual(const Options& opt) {
         simSpkOn = v.simSpeaker && speakerOn;
         simSens = v.sensitivity;
         simVoices = v.speakerVoices;
+        voicesAiOn = profiles.voicesAi;
         fastSim = profiles.fastHaptics;
         voiceOn = profiles.voice;
         voiceVolume = profiles.voiceVolume;
@@ -2116,6 +2121,42 @@ static int cmdVirtual(const Options& opt) {
         applyProfile(true);
     }
     // Captura del sonido del juego para la háptica y el parlante simulados (modo Xbox/PS4)
+    // Voces con IA (voces_ia): DeepFilterNet se carga recién la primera vez que hace falta
+    ds5::DeepFilter deepFilter;
+    ds5::FrameProcessor voiceFrames;
+    ds5::VoiceLeveler voiceLevel;
+    bool aiTried = false, aiRateWarned = false;
+    std::vector<float> aiMono, aiOut;
+    auto aiReady = [&](unsigned rate) -> bool {
+        if (!voicesAiOn || !simSpkOn) return false;
+        if (!aiTried) {
+            aiTried = true;
+            const DWORD t0 = GetTickCount();
+            const bool ok = deepFilter.load(selfDir());
+            std::lock_guard<std::mutex> lg(logMu);
+            if (ok) {
+                voiceFrames.setup(deepFilter.hop(), [&](float* in, float* out) { deepFilter.process(in, out); });
+                std::printf(tr("\nVoces con IA: DeepFilterNet listo (cuadros de %u muestras, cargó en %lu ms).\n",
+                               "\nAI voices: DeepFilterNet ready (%u-sample frames, loaded in %lu ms).\n"),
+                            unsigned(deepFilter.hop()), (unsigned long)(GetTickCount() - t0));
+            } else {
+                std::printf(tr("\nVoces con IA: no disponibles (%s). El parlante sigue como siempre.\n",
+                               "\nAI voices: not available (%s). The speaker works as usual.\n"), deepFilter.error().c_str());
+            }
+            std::fflush(stdout);
+        }
+        if (!deepFilter.loaded()) return false;
+        if (rate != 48000) {
+            if (!aiRateWarned) {
+                aiRateWarned = true;
+                std::lock_guard<std::mutex> lg(logMu);
+                std::printf(tr("\nVoces con IA: el sonido llega a %u Hz y hace falta 48000; el parlante sigue como siempre.\n",
+                               "\nAI voices: sound arrives at %u Hz and 48000 is needed; the speaker works as usual.\n"), rate);
+            }
+            return false;
+        }
+        return true;
+    };
     ds5::ProcessCapture procCap;
     ds5::LoopbackCapture outCap;
     bool simRunning = false;
@@ -2124,9 +2165,10 @@ static int cmdVirtual(const Options& opt) {
     std::vector<float> simHap, simSpk;
     auto simFeed = [&](const float* f, size_t n, unsigned rate) {
         if (!simActive) return;
+        const bool ai = aiReady(rate);
         ds5::SimFx::Config c;
         c.haptics = simHapOn;
-        c.speaker = simSpkOn;
+        c.speaker = simSpkOn && !ai;   // con la IA, el parlante lo maneja ella
         c.sensitivity = simSens;
         c.hapticGain = profHapticGain;
         c.speakerGain = profSpeakerGain;
@@ -2139,6 +2181,19 @@ static int cmdVirtual(const Options& opt) {
         // Mismo margen que con un juego de DualSense: con menos, los paquetes de audio que llegan
         // juntos se descartaban y el sonido se entrecortaba
         if (c.speaker && !simSpk.empty()) speakerFifo.push(simSpk.data(), simSpk.size() / 2);
+        if (ai) {
+            // Estéreo -> mono -> DeepFilterNet (solo quedan las voces) -> volumen parejo -> estéreo
+            aiMono.resize(n);
+            for (size_t i = 0; i < n; ++i) aiMono[i] = 0.5f * (f[2 * i] + f[2 * i + 1]);
+            aiOut.clear();
+            voiceFrames.process(aiMono.data(), n, aiOut);
+            if (!aiOut.empty()) {
+                voiceLevel.setGain(profSpeakerGain);
+                simSpk.resize(aiOut.size() * 2);
+                for (size_t i = 0; i < aiOut.size(); ++i) simSpk[2 * i] = simSpk[2 * i + 1] = voiceLevel.run(aiOut[i]);
+                speakerFifo.push(simSpk.data(), aiOut.size());
+            }
+        }
 #endif
     };
     auto stopSim = [&] {
@@ -2175,7 +2230,8 @@ static int cmdVirtual(const Options& opt) {
         if (simSpkOn) routeSpeaker();
         std::lock_guard<std::mutex> lg(logMu);
         std::printf(tr("\nHáptica simulada%s a partir de %s (sensibilidad %d).\n", "\nSimulated haptics%s from %s (sensitivity %d).\n"),
-                    !simSpkOn ? "" : simVoices ? tr(", y el sonido con las voces por el parlante,", ", plus the sound with voices on the speaker,")
+                    !simSpkOn ? "" : voicesAiOn ? tr(", y solo las voces (IA) por el parlante,", ", plus only the voices (AI) on the speaker,")
+                    : simVoices ? tr(", y el sonido con las voces por el parlante,", ", plus the sound with voices on the speaker,")
                                                : tr(", y los sonidos agudos por el parlante,", ", plus high-pitched sounds on the speaker,"), simSource.c_str(), simSens.load());
     };
 

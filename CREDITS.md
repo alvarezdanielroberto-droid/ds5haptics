@@ -12,6 +12,7 @@ ds5haptics builds on the research and work of others. Thank you all.
 | [libopus](https://opus-codec.org/) — Xiph.Org | Compresión del audio del parlante. Se descarga y compila al construir; el `.exe` la incluye. *Speaker audio codec, built in.* | BSD-3-Clause |
 | [usbip-win2](https://github.com/vadimgrn/usbip-win2) — vadimgrn | Cliente USB/IP con drivers firmados (se instala aparte). *Signed USB/IP client, installed separately.* | BSD-2-Clause (desde / since 0.9.7.0) |
 | [HidHide](https://github.com/nefarius/HidHide) — Nefarius Software Solutions | Oculta el mando real a los juegos (se instala aparte). *Hides the real controller from games, installed separately.* | Ver su repositorio / see its repository |
+| [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) — Hendrik Schröter | Separa las voces del resto del sonido para `voces_ia` (experimental). Se compila al construir y va en el zip con su modelo. *Separates voices from the rest of the sound for `ai_voices` (experimental); built and shipped in the zip with its model.* | MIT / Apache-2.0 |
 | [Linux kernel USB/IP docs](https://docs.kernel.org/usb/usbip_protocol.html) | Protocolo USB/IP. *USB/IP protocol.* | — |
 
 ## Aviso / Disclaimer

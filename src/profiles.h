@@ -81,6 +81,7 @@ struct ProfileSet {
     bool shake = true;          // agitar el mando cambia de modo
     bool micButtonStats = true; // el botón de micrófono muestra u oculta las estadísticas
     bool dsxMods = true;        // experimental: recibir los mods hechos para DSX (UDP 6969)
+    bool voicesAi = false;      // experimental: el parlante saca solo las voces, separadas con IA
     // Háptica simulada con paquetes 0x32 (solo háptica). Probado: si antes el mando recibió
     // paquetes 0x36 (con audio, por ejemplo un aviso hablado), deja de hacer caso a los 0x32
     // a los pocos segundos. Por eso queda apagado: experimental.
@@ -226,6 +227,8 @@ struct ProfileSet {
             } else if (key == "boton_microfono_estadisticas" || key == "botón_micrófono_estadisticas" || key == "mic_button_stats" ||
                        key == "boton_ps_estadisticas" || key == "ps_button_stats") {   // nombres de las pruebas de la v1.1
                 if (inGeneral) ps.micButtonStats = parseBool(val);
+            } else if (key == "voces_ia" || key == "ai_voices") {
+                if (inGeneral) ps.voicesAi = parseBool(val);
             } else if (key == "mods_dsx" || key == "dsx_mods") {
                 if (inGeneral) ps.dsxMods = parseBool(val);
             } else if (key == "atajo_estadisticas" || key == "atajo_estadísticas" || key == "stats_hotkey") {
@@ -320,6 +323,8 @@ static const char* const kDefaultIniEs =
     "# luz_pantalla = si/no: con un juego abierto, la barra de luz toma el color que domina en\r\n"
     "#        la pantalla (rojo, azul, verde...). Solo en [general].\r\n"
     "# luz_ritmo = si/no: con luz_pantalla, el brillo late con los golpes del juego.\r\n"
+    "# voces_ia = si/no (EXPERIMENTAL): con parlante_simulado, el parlante saca solo las voces,\r\n"
+    "#        separadas de la musica y los efectos con IA (DeepFilterNet). Solo en [general].\r\n"
     "# modo_automatico = xbox / ps4: a que modo pasan esos juegos (ps4 = iconos de PlayStation\r\n"
     "#        en los juegos que admiten el mando de PS4). Solo en [general].\r\n"
     "# voz = si/no: avisos hablados por el parlante del mando (modo, bateria baja).\r\n"
@@ -352,6 +357,7 @@ static const char* const kDefaultIniEs =
     "brillo_luz = 100\r\n"
     "luz_pantalla = no\r\n"
     "luz_ritmo = si\r\n"
+    "voces_ia = no\r\n"
     "idioma = auto\r\n"
     "\r\n"
     "# Un perfil por juego: entre corchetes, parte del nombre del .exe del juego.\r\n"
@@ -401,6 +407,8 @@ static const char* const kDefaultIniEn =
     "# screen_light = yes/no: while a game is open, the light bar takes the color that\r\n"
     "#        dominates the screen (red, blue, green...). Only in [general].\r\n"
     "# light_rhythm = yes/no: with screen_light, the brightness pulses with the game's hits.\r\n"
+    "# ai_voices = yes/no (EXPERIMENTAL): with simulated_speaker, the speaker plays only the\r\n"
+    "#        voices, separated from music and effects by AI (DeepFilterNet). Only in [general].\r\n"
     "# auto_mode = xbox / ps4: which mode those games switch to (ps4 = PlayStation icons in\r\n"
     "#        games that support the PS4 controller). Only in [general].\r\n"
     "# voice = yes/no: spoken notices through the controller speaker (mode, low battery).\r\n"
@@ -433,6 +441,7 @@ static const char* const kDefaultIniEn =
     "light_brightness = 100\r\n"
     "screen_light = no\r\n"
     "light_rhythm = yes\r\n"
+    "ai_voices = no\r\n"
     "language = auto\r\n"
     "\r\n"
     "# One profile per game: in brackets, part of the game's .exe name.\r\n"
@@ -537,6 +546,16 @@ static const char* const kIniUpgradeBlock6 =
     "luz_pantalla = no\r\n"
     "luz_ritmo = si\r\n"
     "parlante_voces = no\r\n";
+
+// Séptima actualización (v1.3, experimental): voces separadas con IA para el parlante
+static const char* const kIniUpgradeBlock7 =
+    "\r\n"
+    "# --- Experimental (v1.3) ---\r\n"
+    "# voces_ia = si/no: en modo xbox/ps4 con parlante_simulado, el parlante del mando saca solo\r\n"
+    "#        las voces del juego, separadas de la musica y los efectos con IA (DeepFilterNet).\r\n"
+    "#        Usa un nucleo de la CPU. English: ai_voices.\r\n"
+    "[general]\r\n"
+    "voces_ia = no\r\n";
 
 // Modo elegido agitando el mando: se anota en el perfil del juego. 'section' es el nombre
 // del perfil que ya coincide con el juego (si hay) o el del .exe; la sección repetida se

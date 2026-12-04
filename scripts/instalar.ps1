@@ -109,7 +109,8 @@ New-Item -ItemType Directory -Force $dest | Out-Null
 $sameDir = (Resolve-Path $root).Path.TrimEnd('\') -ieq (Resolve-Path $dest).Path.TrimEnd('\')
 if (-not $sameDir) {
     Copy-Item $exe -Destination $dest -Force
-    foreach ($extra in 'README.md', 'LICENSE', 'CREDITS.md', 'desinstalar.bat', 'configurar-hidhide.bat', 'perfiles.bat') {
+    foreach ($extra in 'README.md', 'LICENSE', 'CREDITS.md', 'desinstalar.bat', 'configurar-hidhide.bat', 'perfiles.bat',
+                     'deepfilter.dll', 'DeepFilterNet3_onnx.tar.gz', 'DeepFilterNet-LICENSE-MIT.txt') {
         $p = Join-Path $root $extra
         if (Test-Path $p) { Copy-Item $p -Destination $dest -Force }
     }
