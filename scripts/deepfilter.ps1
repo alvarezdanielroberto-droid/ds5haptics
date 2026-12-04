@@ -20,20 +20,27 @@ try {
     }
     Push-Location dfn
     try {
+        # 'cargo rustc --crate-type cdylib': la versión publicada solo arma la librería de Rust
+        # (libdf.rlib); así sale también df.dll, la que puede cargar ds5haptics.
         # La versión publicada fija dependencias viejas: 'time' anterior a 0.3.35 ya no compila
         # con el Rust actual (error E0282). Se actualiza esa; si igual falla, se actualiza todo.
         cargo update -p time
-        cargo build --release -p deep_filter --features capi
+        cargo rustc --release -p deep_filter --features capi --crate-type cdylib
         if ($LASTEXITCODE -ne 0) {
             Write-Warning 'Falló la compilación; pruebo con todas las dependencias actualizadas'
             cargo update
-            cargo build --release -p deep_filter --features capi
+            cargo rustc --release -p deep_filter --features capi --crate-type cdylib
             if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
         }
         $dll = Get-ChildItem target/release -Filter *.dll | Where-Object { $_.Name -match '^(df|deep_filter|deepfilter)\.dll$' } | Select-Object -First 1
         if (-not $dll) {
             Get-ChildItem target/release | Format-Table Name, Length
             throw 'no encontré la DLL de DeepFilterNet'
+        }
+        # ¿Exporta las funciones que usa ds5haptics?
+        $bytes = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dll.FullName))
+        foreach ($fn in 'df_create', 'df_get_frame_length', 'df_process_frame', 'df_free', 'df_set_atten_lim') {
+            Write-Host ("  {0}: {1}" -f $fn, $(if ($bytes.Contains($fn)) { 'sí' } else { 'NO' }))
         }
         $model = Get-ChildItem models -Filter 'DeepFilterNet3_onnx.tar.gz' | Select-Object -First 1
         if (-not $model) { throw 'no encontré models/DeepFilterNet3_onnx.tar.gz' }
