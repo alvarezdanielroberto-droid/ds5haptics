@@ -7,6 +7,7 @@
 # ds5haptics and copies it, with its model, into the zip folder. If anything fails, it warns and
 # the zip ships without it (ds5haptics works the same, just without voces_ia).
 param([Parameter(Mandatory = $true)][string]$Dest)
+$Dest = (Resolve-Path $Dest).Path   # ruta completa: más abajo se cambia de carpeta
 
 $tag = 'v0.5.6'
 try {
