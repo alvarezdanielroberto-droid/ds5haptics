@@ -65,6 +65,7 @@ extern "C" {
 #include "gestures.h"
 #include "sim_fx.h"
 #include "voice_ai.h"
+#include "effects_sep.h"
 #include "process_capture.h"
 #include "dsx_protocol.h"
 #include "dsx_udp.h"
@@ -956,7 +957,8 @@ static void ensureIni() {
         const bool need5 = low.find("espera_automatico") == std::string::npos && low.find("auto_wait") == std::string::npos;
         const bool need6 = low.find("ahorro_bateria") == std::string::npos && low.find("battery_saver") == std::string::npos;
         const bool need7 = low.find("voces_ia") == std::string::npos && low.find("ai_voices") == std::string::npos;
-        if (!need1 && !need2 && !need3 && !need4 && !need5 && !need6 && !need7) return;
+        const bool need8 = !need7 && low.find("efectos_ia") == std::string::npos && low.find("ai_effects") == std::string::npos;
+        if (!need1 && !need2 && !need3 && !need4 && !need5 && !need6 && !need7 && !need8) return;
         if (FILE* a = _wfopen(p.c_str(), L"ab")) {
             if (need1) std::fputs(ds5::kIniUpgradeBlock, a);
             if (need2) std::fputs(ds5::kIniUpgradeBlock2, a);
@@ -965,6 +967,7 @@ static void ensureIni() {
             if (need5) std::fputs(ds5::kIniUpgradeBlock5, a);
             if (need6) std::fputs(ds5::kIniUpgradeBlock6, a);
             if (need7) std::fputs(ds5::kIniUpgradeBlock7, a);
+            if (need8) std::fputs(ds5::kIniUpgradeBlock8, a);
             std::fclose(a);
         }
         return;
@@ -1421,6 +1424,7 @@ static int cmdVirtual(const Options& opt) {
     std::atomic<bool> simActive{false}, simHapOn{true}, simSpkOn{false}, simVoices{false};
     std::atomic<bool> voicesAiOn{false};      // voces_ia (experimental)
     std::atomic<int> voicesAiDb{100};
+    std::atomic<int> effectsAiPct{60};        // efectos_ia: volumen de los golpes junto a las voces (0 = no)
     std::atomic<bool> aiFeeding{false};       // la IA está mandando sonido al parlante
     std::atomic<unsigned> aiShort{0};         // veces que al parlante le faltó sonido de la IA
     std::atomic<bool> fastSim{false};         // haptica_rapida (experimental)
@@ -2101,6 +2105,7 @@ static int cmdVirtual(const Options& opt) {
         simVoices = v.speakerVoices;
         voicesAiOn = profiles.voicesAi;
         voicesAiDb = profiles.voicesAiDb;
+        effectsAiPct = profiles.effectsAiPct;
         fastSim = profiles.fastHaptics;
         voiceOn = profiles.voice;
         voiceVolume = profiles.voiceVolume;
@@ -2137,7 +2142,9 @@ static int cmdVirtual(const Options& opt) {
     double aiMsSum = 0, aiMsMax = 0, aiAudioMs = 0;
     unsigned aiDrops0 = 0, aiShort0 = 0;
     DWORD aiLogAt = 0;
-    std::vector<float> aiMono, aiOut;
+    std::vector<float> aiMono, aiOut, aiEff, aiFull, aiEffTmp, aiFrameIn;
+    ds5::EffectsSeparator effSep;
+    ds5::EffectsLeveler effLevel;
     auto aiReady = [&](unsigned rate) -> bool {
         if (!voicesAiOn || !simSpkOn) return false;
         if (!aiTried) {
@@ -2146,7 +2153,20 @@ static int cmdVirtual(const Options& opt) {
             const bool ok = deepFilter.load(selfDir());
             std::lock_guard<std::mutex> lg(logMu);
             if (ok) {
-                voiceFrames.setup(deepFilter.hop(), [&](float* in, float* out) { deepFilter.process(in, out); });
+                voiceFrames.setup(deepFilter.hop(), [&](float* in, float* out) {
+                    // Cada cuadro también pasa por la separación de golpes (efectos_ia)
+                    const size_t h = deepFilter.hop();
+                    aiFull.insert(aiFull.end(), in, in + h);
+                    if (effectsAiPct > 0) {
+                        aiEffTmp.clear();
+                        effSep.process(in, h, aiEffTmp);
+                        aiEff.insert(aiEff.end(), aiEffTmp.begin(), aiEffTmp.end());
+                    } else {
+                        aiEff.insert(aiEff.end(), h, 0.0f);
+                    }
+                    aiFrameIn.assign(in, in + h);   // la IA podría tocar la entrada
+                    deepFilter.process(aiFrameIn.data(), out);
+                });
                 std::printf(tr("\nVoces con IA: DeepFilterNet listo (cuadros de %u muestras, cargó en %lu ms).\n",
                                "\nAI voices: DeepFilterNet ready (%u-sample frames, loaded in %lu ms).\n"),
                             unsigned(deepFilter.hop()), (unsigned long)(GetTickCount() - t0));
@@ -2202,6 +2222,8 @@ static int cmdVirtual(const Options& opt) {
             aiMono.resize(n);
             for (size_t i = 0; i < n; ++i) aiMono[i] = 0.5f * (f[2 * i] + f[2 * i + 1]);
             aiOut.clear();
+            aiEff.clear();
+            aiFull.clear();
             LARGE_INTEGER t0, t1;
             QueryPerformanceCounter(&t0);
             voiceFrames.process(aiMono.data(), n, aiOut);
@@ -2212,8 +2234,14 @@ static int cmdVirtual(const Options& opt) {
             if (!aiOut.empty()) aiMsMax = std::max(aiMsMax, ms * double(deepFilter.hop()) / double(aiOut.size()));
             if (!aiOut.empty()) {
                 voiceLevel.setGain(profSpeakerGain);
+                effLevel.setGain(profSpeakerGain * float(effectsAiPct.load()) / 100.0f);
+                const bool fx = effectsAiPct > 0 && aiEff.size() == aiOut.size() && aiFull.size() == aiOut.size();
                 simSpk.resize(aiOut.size() * 2);
-                for (size_t i = 0; i < aiOut.size(); ++i) simSpk[2 * i] = simSpk[2 * i + 1] = voiceLevel.run(aiOut[i]);
+                for (size_t i = 0; i < aiOut.size(); ++i) {
+                    float v = voiceLevel.run(aiOut[i]);
+                    if (fx) v = std::tanh(v + effLevel.run(aiFull[i], aiEff[i]));
+                    simSpk[2 * i] = simSpk[2 * i + 1] = v;
+                }
                 // Más margen que el parlante normal (~64 ms): la IA entrega a tirones
                 speakerFifo.push(simSpk.data(), aiOut.size(), 6, 3);
             }
@@ -2268,7 +2296,8 @@ static int cmdVirtual(const Options& opt) {
         if (simSpkOn) routeSpeaker();
         std::lock_guard<std::mutex> lg(logMu);
         std::printf(tr("\nHáptica simulada%s a partir de %s (sensibilidad %d).\n", "\nSimulated haptics%s from %s (sensitivity %d).\n"),
-                    !simSpkOn ? "" : voicesAiOn ? tr(", y solo las voces (IA) por el parlante,", ", plus only the voices (AI) on the speaker,")
+                    !simSpkOn ? "" : voicesAiOn ? (effectsAiPct > 0 ? tr(", y las voces (IA) y los efectos, sin música, por el parlante,", ", plus voices (AI) and effects, without music, on the speaker,")
+                                                                     : tr(", y solo las voces (IA) por el parlante,", ", plus only the voices (AI) on the speaker,"))
                     : simVoices ? tr(", y el sonido con las voces por el parlante,", ", plus the sound with voices on the speaker,")
                                                : tr(", y los sonidos agudos por el parlante,", ", plus high-pitched sounds on the speaker,"), simSource.c_str(), simSens.load());
     };
