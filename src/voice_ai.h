@@ -54,30 +54,73 @@ private:
     std::vector<float> in_, tmp_;
 };
 
-// Lleva las voces a un volumen parejo: sube rápido si la voz está baja (hasta 30x) y no
-// amplifica el silencio
-class VoiceLeveler {
+// Filtro de 2.º orden (RBJ), para recortar lo que no es voz después de la IA
+class VoiceBiquad {
 public:
-    void setGain(float g) { gain_ = g; }
-
-    float run(float v) {
-        // nivel de la voz: RMS con ~30 ms; referencia: el pico de los últimos ~3 s
-        e_ += (v * v - e_) * kAvg;
-        const float lvl = std::sqrt(e_);
-        ref_ = lvl > ref_ ? ref_ + (lvl - ref_) * kAtk : std::max(ref_ * kRel, kRefMin);
-        float g = kTarget / ref_;
-        if (lvl < kFloor) g *= lvl / kFloor;   // silencio: no levantar el ruido de fondo
-        return std::tanh(v * g * gain_);
+    void highpass(float fs, float fc) { set(fs, fc, true); }
+    void lowpass(float fs, float fc) { set(fs, fc, false); }
+    float run(float x) {
+        const float y = b0_ * x + z1_;
+        z1_ = b1_ * x - a1_ * y + z2_;
+        z2_ = b2_ * x - a2_ * y;
+        return y;
     }
 
 private:
-    static constexpr float kTarget = 0.35f;
-    static constexpr float kRefMin = 0.0117f;   // amplificación máxima ~30x
-    static constexpr float kFloor = 0.0015f;
-    static constexpr float kAvg = 0.0007f;      // ~30 ms a 48 kHz
-    static constexpr float kAtk = 0.0004f;      // ~50 ms
-    static constexpr float kRel = 0.999993f;    // ~3 s
-    float e_ = 0, ref_ = kRefMin, gain_ = 1.0f;
+    void set(float fs, float fc, bool hp) {
+        const float w = 2.0f * 3.14159265f * fc / fs, c = std::cos(w), al = std::sin(w) / (2.0f * 0.70710678f);
+        const float a0 = 1.0f + al;
+        b0_ = (hp ? (1.0f + c) : (1.0f - c)) / 2.0f / a0;
+        b1_ = (hp ? -(1.0f + c) : (1.0f - c)) / a0;
+        b2_ = b0_;
+        a1_ = -2.0f * c / a0;
+        a2_ = (1.0f - al) / a0;
+    }
+    float b0_ = 1, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
+};
+
+// Después de la IA: deja solo la banda de la voz (150 Hz - 4,5 kHz, así no pasan los
+// chasquidos muy agudos) y la lleva a un volumen parejo, sin cortes bruscos:
+//   - compuerta suave: se abre en 5 ms, espera 200 ms y se cierra en ~150 ms, así no recorta
+//     el final de las sílabas ni deja pasar el siseo de fondo entre frases;
+//   - volumen: sube despacio (~0,3 s) hasta 12x si la voz está baja, sin saturar.
+class VoiceLeveler {
+public:
+    VoiceLeveler() {
+        hp_.highpass(48000.0f, 150.0f);
+        lp1_.lowpass(48000.0f, 4500.0f);
+        lp2_.lowpass(48000.0f, 4500.0f);
+    }
+    void setGain(float g) { gain_ = g; }
+
+    float run(float v) {
+        v = lp2_.run(lp1_.run(hp_.run(v)));
+        e_ += (v * v - e_) * kAvg;
+        const float lvl = std::sqrt(e_);
+        // Compuerta
+        if (lvl > kFloor) hold_ = kHold;
+        else if (hold_ > 0) --hold_;
+        const float gt = hold_ > 0 ? 1.0f : 0.0f;
+        gate_ += (gt - gate_) * (gt > gate_ ? kGateOpen : kGateClose);
+        // Volumen: referencia = nivel de la voz de los últimos segundos
+        if (hold_ > 0) ref_ = lvl > ref_ ? ref_ + (lvl - ref_) * kAtk : std::max(ref_ * kRel, kRefMin);
+        const float g = kTarget / ref_;
+        return std::tanh(v * g * gate_ * gain_);
+    }
+
+private:
+    static constexpr float kTarget = 0.3f;
+    static constexpr float kRefMin = 0.025f;     // amplificación máxima 12x
+    static constexpr float kFloor = 0.002f;
+    static constexpr float kAvg = 0.0007f;       // ~30 ms a 48 kHz
+    static constexpr float kAtk = 0.00007f;      // ~0,3 s
+    static constexpr float kRel = 0.999993f;     // ~3 s
+    static constexpr int kHold = 9600;           // 200 ms
+    static constexpr float kGateOpen = 0.004f;   // ~5 ms
+    static constexpr float kGateClose = 0.00014f;   // ~150 ms
+    VoiceBiquad hp_, lp1_, lp2_;
+    float e_ = 0, ref_ = kRefMin, gain_ = 1.0f, gate_ = 0;
+    int hold_ = 0;
 };
 
 }  // namespace ds5
@@ -122,6 +165,11 @@ public:
         hop_ = frameLen_(st_);
         if (hop_ == 0 || hop_ > 4800) { err_ = "tamaño de cuadro inesperado"; unload(); return false; }
         return true;
+    }
+
+    // Cuánto (dB) se baja lo que no es voz
+    void setAttenuation(float db) {
+        if (st_ && setAtten_) setAtten_(st_, db);
     }
 
     size_t hop() const { return hop_; }

@@ -1420,6 +1420,9 @@ static int cmdVirtual(const Options& opt) {
     ds5::SimFx simFx;
     std::atomic<bool> simActive{false}, simHapOn{true}, simSpkOn{false}, simVoices{false};
     std::atomic<bool> voicesAiOn{false};      // voces_ia (experimental)
+    std::atomic<int> voicesAiDb{100};
+    std::atomic<bool> aiFeeding{false};       // la IA está mandando sonido al parlante
+    std::atomic<unsigned> aiShort{0};         // veces que al parlante le faltó sonido de la IA
     std::atomic<bool> fastSim{false};         // haptica_rapida (experimental)
     // Bytes de háptica por reporte 0x32. Con menos de 64 el mando no rellena: reproduce el
     // reporte completo con ceros y suena un zumbido intermitente (probado). Quedan 64.
@@ -1733,7 +1736,7 @@ static int cmdVirtual(const Options& opt) {
             }
 #ifdef DS5_WITH_OPUS
             if (encOk && !lite) {
-                speakerFifo.pop(spk.data());
+                if (!speakerFifo.pop(spk.data()) && aiFeeding) ++aiShort;
                 voiceQ.mixInto(spk.data(), ds5::kSpeakerInFrames);
                 if (saverOn) {
                     bool silent = hapticSilent(chunk, n);
@@ -2097,6 +2100,7 @@ static int cmdVirtual(const Options& opt) {
         simSens = v.sensitivity;
         simVoices = v.speakerVoices;
         voicesAiOn = profiles.voicesAi;
+        voicesAiDb = profiles.voicesAiDb;
         fastSim = profiles.fastHaptics;
         voiceOn = profiles.voice;
         voiceVolume = profiles.voiceVolume;
@@ -2126,6 +2130,13 @@ static int cmdVirtual(const Options& opt) {
     ds5::FrameProcessor voiceFrames;
     ds5::VoiceLeveler voiceLevel;
     bool aiTried = false, aiRateWarned = false;
+    int aiDbSet = -1;
+    // Diagnóstico (cada ~20 s en el registro): cuánto tarda la IA y si al parlante le falta sonido
+    LARGE_INTEGER aiFq{};
+    QueryPerformanceFrequency(&aiFq);
+    double aiMsSum = 0, aiMsMax = 0, aiAudioMs = 0;
+    unsigned aiDrops0 = 0, aiShort0 = 0;
+    DWORD aiLogAt = 0;
     std::vector<float> aiMono, aiOut;
     auto aiReady = [&](unsigned rate) -> bool {
         if (!voicesAiOn || !simSpkOn) return false;
@@ -2146,6 +2157,10 @@ static int cmdVirtual(const Options& opt) {
             std::fflush(stdout);
         }
         if (!deepFilter.loaded()) return false;
+        if (aiDbSet != voicesAiDb) {
+            aiDbSet = voicesAiDb;
+            deepFilter.setAttenuation(float(aiDbSet));
+        }
         if (rate != 48000) {
             if (!aiRateWarned) {
                 aiRateWarned = true;
@@ -2181,17 +2196,39 @@ static int cmdVirtual(const Options& opt) {
         // Mismo margen que con un juego de DualSense: con menos, los paquetes de audio que llegan
         // juntos se descartaban y el sonido se entrecortaba
         if (c.speaker && !simSpk.empty()) speakerFifo.push(simSpk.data(), simSpk.size() / 2);
+        aiFeeding = ai;
         if (ai) {
-            // Estéreo -> mono -> DeepFilterNet (solo quedan las voces) -> volumen parejo -> estéreo
+            // Estéreo -> mono -> DeepFilterNet (solo quedan las voces) -> banda y volumen de voz -> estéreo
             aiMono.resize(n);
             for (size_t i = 0; i < n; ++i) aiMono[i] = 0.5f * (f[2 * i] + f[2 * i + 1]);
             aiOut.clear();
+            LARGE_INTEGER t0, t1;
+            QueryPerformanceCounter(&t0);
             voiceFrames.process(aiMono.data(), n, aiOut);
+            QueryPerformanceCounter(&t1);
+            const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(aiFq.QuadPart);
+            aiMsSum += ms;
+            aiAudioMs += double(n) / 48.0;
+            if (!aiOut.empty()) aiMsMax = std::max(aiMsMax, ms * double(deepFilter.hop()) / double(aiOut.size()));
             if (!aiOut.empty()) {
                 voiceLevel.setGain(profSpeakerGain);
                 simSpk.resize(aiOut.size() * 2);
                 for (size_t i = 0; i < aiOut.size(); ++i) simSpk[2 * i] = simSpk[2 * i + 1] = voiceLevel.run(aiOut[i]);
-                speakerFifo.push(simSpk.data(), aiOut.size());
+                // Más margen que el parlante normal (~64 ms): la IA entrega a tirones
+                speakerFifo.push(simSpk.data(), aiOut.size(), 6, 3);
+            }
+            const DWORD now = GetTickCount();
+            if (!aiLogAt) aiLogAt = now;
+            if (now - aiLogAt >= 20000 && aiAudioMs > 0) {
+                const unsigned drops = speakerFifo.drops(), shorts = aiShort;
+                std::lock_guard<std::mutex> lg(logMu);
+                std::printf(tr("\nVoces con IA: usa el %.0f%% de un núcleo (cuadro de 10 ms: máx %.1f ms); descartes %u, faltantes %u.\n",
+                               "\nAI voices: uses %.0f%% of a core (10 ms frame: max %.1f ms); drops %u, gaps %u.\n"),
+                            aiMsSum / aiAudioMs * 100.0, aiMsMax, drops - aiDrops0, shorts - aiShort0);
+                std::fflush(stdout);
+                aiDrops0 = drops, aiShort0 = shorts;
+                aiMsSum = aiMsMax = aiAudioMs = 0;
+                aiLogAt = now;
             }
         }
 #endif
@@ -2199,6 +2236,7 @@ static int cmdVirtual(const Options& opt) {
     auto stopSim = [&] {
         if (!simRunning) return;
         simActive = false;
+        aiFeeding = false;
         procCap.stop();
         outCap.stop();
         simRunning = false;
