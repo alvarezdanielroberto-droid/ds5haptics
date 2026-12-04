@@ -35,6 +35,7 @@ jobs:
           ./build/test_v11
           ./build/test_dsx
           ./build/test_ambient
+          ./build/test_voice_ai
           if [ -x ./build/test_speaker ]; then ./build/test_speaker; fi
           python3 tests/test_usbip_client.py ./build/usbip_harness
           python3 tests/test_pads.py ./build/usbip_harness
@@ -66,6 +67,7 @@ jobs:
           Copy-Item build/Release/ds5haptics.exe $dir
           Copy-Item instalar.bat, desinstalar.bat, configurar-hidhide.bat, perfiles.bat, README.md, LICENSE, CREDITS.md $dir
           Copy-Item scripts/instalar.ps1 "$dir/scripts"
+          & ./scripts/deepfilter.ps1 -Dest $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
           "ZIP=dist/$name.zip" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4
