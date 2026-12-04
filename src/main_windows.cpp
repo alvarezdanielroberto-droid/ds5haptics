@@ -53,6 +53,7 @@ extern "C" {
 #include "haptic_audio.h"
 #include "haptic_live.h"
 #include "wasapi_capture.h"
+#include "usb_audio.h"
 #include "usbip_server.h"
 #include "virtual_dualsense.h"
 #include "virtual_pads.h"
@@ -1107,6 +1108,96 @@ static int cmdBattery(const Options& opt) {
     }
     std::printf(tr("No se pudo leer la batería (el mando no mandó reportes completos).\n", "Could not read the battery (the controller sent no full reports).\n"));
     return 1;
+}
+
+// Prueba del mando por cable: ¿se puede mandar el sonido del parlante y la háptica directo por
+// USB? Muestra la demora de la salida de audio del mando y hace sonar/vibrar unas pruebas.
+static int cmdUsbTest(const Options& opt) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    (void)opt;
+    DeviceInfo usbDi;
+    bool have = false;
+    for (const auto& d : enumerateDualSense())
+        if (!d.bluetooth) { usbDi = d; have = true; break; }
+    if (!have) {
+        std::printf(tr("No hay un DualSense conectado por cable. Enchufalo por USB y repetí.\n", "No DualSense connected by cable. Plug it in over USB and try again.\n"));
+        return 1;
+    }
+    std::printf(tr("Mando por cable: %s  VID %04X PID %04X  (in %u / out %u / feat %u bytes)\n  %s\n", "Wired controller: %s  VID %04X PID %04X  (in %u / out %u / feat %u bytes)\n  %s\n"),
+                narrow(usbDi.product).c_str(), usbDi.vid, usbDi.pid, usbDi.inLen, usbDi.outLen, usbDi.featLen, narrow(usbDi.instanceId).c_str());
+    HidDevice dev;
+    if (!dev.open(usbDi)) {
+        std::printf(tr("No se pudo abrir el mando (%s). Cerrá ds5haptics (Salir en el ícono) y DSX/DS4Windows.\n", "Could not open the controller (%s). Close ds5haptics (Exit in the tray) and DSX/DS4Windows.\n"), lastErr().c_str());
+        return 1;
+    }
+    // Entrada: ¿llegan reportes 0x01 de 64 bytes?
+    {
+        std::vector<uint8_t> buf;
+        int ok = 0, other = 0, firstId = -1, firstLen = 0;
+        for (int i = 0; i < 100; ++i) {
+            int n = dev.readReport(buf, 100);
+            if (n <= 0) continue;
+            if (firstId < 0) { firstId = buf[0]; firstLen = n; }
+            if (buf[0] == 0x01 && n >= 64) ++ok; else ++other;
+        }
+        std::printf(tr("Entrada: %d reportes 0x01 de 64 bytes, %d otros (el primero: 0x%02X, %d bytes).\n", "Input: %d 0x01 reports of 64 bytes, %d others (first: 0x%02X, %d bytes).\n"),
+                    ok, other, firstId, firstLen);
+    }
+    std::wstring epName, ep = ds5::UsbAudioOut::findController(&epName);
+    if (ep.empty()) {
+        std::printf(tr("No encontré la salida de audio del mando en Windows (Configuración > Sonido).\n", "Could not find the controller's audio output in Windows (Settings > Sound).\n"));
+        return 1;
+    }
+    std::printf(tr("Salida de audio: %s\n", "Audio output: %s\n"), narrow(epName).c_str());
+    std::atomic<int> phase{0};
+    double t = 0;
+    ds5::UsbAudioOut out;
+    bool started = out.start(ep, [&](float* o, size_t n) {
+        const int ph = phase;
+        for (size_t i = 0; i < n; ++i, t += 1.0 / 48000.0) {
+            float* f = o + i * 4;
+            const float tone = 0.35f * float(std::sin(2.0 * 3.14159265358979 * 440.0 * t));
+            if (ph == 1 || ph == 2) f[0] = f[1] = tone;
+            if (ph == 3) {   // golpes de háptica: izquierda y derecha alternados, 150 ms cada 400 ms
+                const double c = std::fmod(t, 0.8);
+                const float hz = 0.9f * float(std::sin(2.0 * 3.14159265358979 * 120.0 * t));
+                if (c < 0.15) f[2] = hz;
+                else if (c >= 0.4 && c < 0.55) f[3] = hz;
+            }
+        }
+    });
+    if (!started) {
+        std::printf(tr("No se pudo abrir la salida de audio del mando: %s\n", "Could not open the controller's audio output: %s\n"), out.error().c_str());
+        return 1;
+    }
+    std::printf(tr("Formato: %s\n\n", "Format: %s\n\n"), out.description().c_str());
+    auto send = [&](uint8_t path, uint8_t r, uint8_t g, uint8_t b) {
+        uint8_t rep[48];
+        ds5::buildUsbSpeakerReport(rep, path);
+        rep[2] = 0x04;   // valid_flag1: color de la barra de luz
+        rep[45] = r, rep[46] = g, rep[47] = b;
+        return dev.write(rep, sizeof(rep), opt.setOutputReport, 100);
+    };
+    struct Step { int phase; uint8_t path; const char* es; const char* en; uint8_t r, g, b; };
+    const Step steps[] = {
+        {1, 3, "Prueba 1 (luz roja): pitido por el parlante (ruta 3)", "Test 1 (red light): beep on the speaker (path 3)", 0xFF, 0, 0},
+        {2, 2, "Prueba 2 (luz verde): pitido por el parlante (ruta 2)", "Test 2 (green light): beep on the speaker (path 2)", 0, 0xFF, 0},
+        {3, 3, "Prueba 3 (luz azul): golpes de háptica, izquierda y derecha", "Test 3 (blue light): haptic taps, left and right", 0, 0, 0xFF},
+    };
+    for (const auto& st : steps) {
+        const bool w = send(st.path, st.r, st.g, st.b);
+        std::printf("%s%s\n", tr(st.es, st.en), w ? "" : tr(" — NO se pudo mandar el ajuste al mando", " — could NOT send the setting to the controller"));
+        std::fflush(stdout);
+        phase = st.phase;
+        Sleep(3000);
+        phase = 0;
+        Sleep(800);
+    }
+    std::printf(tr("\nListo. Contale a Claude qué pruebas se escucharon / sintieron, y pasale este texto.\n"
+                   "Cortes del audio durante la prueba: %u\n", "\nDone. Tell Claude which tests you heard / felt, and send this text.\nAudio dropouts during the test: %u\n"),
+                out.underruns());
+    out.stop();
+    return 0;
 }
 
 static int cmdConfig() {
@@ -2731,6 +2822,7 @@ int wmain(int argc, wchar_t** wargv) {
     if (cmd == "config") return cmdConfig();
     if (cmd == "version" || cmd == "--version") { std::printf("ds5haptics %s\n", DS5_VERSION); return 0; }
     if (cmd == "battery" || cmd == "bateria") return cmdBattery(opt);
+    if (cmd == "usb-test" || cmd == "prueba-cable") return cmdUsbTest(opt);
 
     std::vector<int8_t> pcm;
     if (cmd == "test") {
