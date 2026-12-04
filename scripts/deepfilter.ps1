@@ -20,8 +20,16 @@ try {
     }
     Push-Location dfn
     try {
+        # La versión publicada fija dependencias viejas: 'time' anterior a 0.3.35 ya no compila
+        # con el Rust actual (error E0282). Se actualiza esa; si igual falla, se actualiza todo.
+        cargo update -p time
         cargo build --release -p deep_filter --features capi
-        if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Falló la compilación; pruebo con todas las dependencias actualizadas'
+            cargo update
+            cargo build --release -p deep_filter --features capi
+            if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
+        }
         $dll = Get-ChildItem target/release -Filter *.dll | Where-Object { $_.Name -match '^(df|deep_filter|deepfilter)\.dll$' } | Select-Object -First 1
         if (-not $dll) {
             Get-ChildItem target/release | Format-Table Name, Length
@@ -40,3 +48,5 @@ try {
 } catch {
     Write-Warning "DeepFilterNet no se pudo compilar: $_. El zip sale sin voces_ia."
 }
+# Que un error de cargo/git no haga fallar el paso del zip (GitHub mira el último código de salida)
+$global:LASTEXITCODE = 0
