@@ -93,6 +93,47 @@ int main() {
         for (size_t i = 0; i < n; ++i) pk = std::max(pk, double(std::fabs(lv2.run(hits[i], yh[i]))));
         CHECK(pk > 0.2 && pk < 1.0, "golpes: se escuchan sin pasarse (pico %.2f)", pk);
     }
+    // Voces: con lo que separa la IA (acá, la voz misma, 35 ms tarde), los arranques de sílaba no
+    // pasan como efectos; los golpes sí
+    {
+        std::vector<float> voice(n, 0.0f), mix(n);
+        double ph = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const double t = double(i) / 48000.0;
+            const double f0 = 140.0 * (1.0 + 0.03 * std::sin(2 * 3.14159265 * 5.0 * t));   // vibrato
+            ph += 2 * 3.14159265 * f0 / 48000.0;
+            const double syl = std::fmod(t, 0.24);   // sílabas de 180 ms, pausas de 60 ms
+            if (syl >= 0.18) continue;
+            float v = 0;
+            for (int h = 2; h <= 25; ++h) v += float(std::sin(ph * h) / h);
+            voice[i] = 0.25f * v;
+        }
+        for (size_t i = 0; i < n; ++i) mix[i] = voice[i] + hits[i];
+        auto run = [&](bool useVoice) {
+            ds5::EffectsSeparator sep;
+            ds5::VoiceSpectrum vs;
+            if (useVoice) sep.setVoice(&vs.magnitudes());
+            const size_t delay = 1680, chunk = 480;
+            std::vector<float> out, late(chunk);
+            for (size_t p = 0; p < n; p += chunk) {
+                const size_t c = std::min(chunk, n - p);
+                for (size_t i = 0; i < c; ++i) late[i] = p + i >= delay ? voice[p + i - delay] : 0.0f;
+                vs.process(late.data(), c);
+                sep.process(&mix[p], c, out);
+            }
+            return out;
+        };
+        auto plain = run(false), clean = run(true);
+        double leakPlain = 0, leakClean = 0, hitPlain = 0, hitClean = 0;
+        for (size_t h = 24000 + 14400; h + 14400 < n; h += 14400) {
+            hitPlain += energy(plain, h + 512, h + 512 + 1200);
+            hitClean += energy(clean, h + 512, h + 512 + 1200);
+            leakPlain += energy(plain, h + 4800, h + 14000);
+            leakClean += energy(clean, h + 4800, h + 14000);
+        }
+        CHECK(leakClean < leakPlain * 0.3, "sin voces: los arranques de sílaba casi no pasan (%.0f%% de lo que pasaba)", 100.0 * leakClean / (leakPlain + 1e-12));
+        CHECK(hitClean > hitPlain * 0.5, "sin voces: los golpes siguen pasando (%.0f%%)", 100.0 * hitClean / (hitPlain + 1e-12));
+    }
     if (fails) { std::printf("%d prueba(s) fallaron\n", fails); return 1; }
     std::printf("OK: separación de efectos (golpes sí, música sostenida no) correcta\n");
     return 0;

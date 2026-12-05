@@ -2259,7 +2259,9 @@ static int cmdVirtual(const Options& opt) {
     // Captura del sonido del juego para la háptica y el parlante simulados (modo Xbox/PS4)
     // Voces con IA (voces_ia): DeepFilterNet se carga recién la primera vez que hace falta
     ds5::DeepFilter deepFilter;
-    ds5::FrameProcessor voiceFrames;
+    ds5::FrameProcessor voiceFrames, voiceOnlyFrames;
+    ds5::VoiceSpectrum voiceSpec;           // dónde suenan las voces (para sacarlas de los efectos)
+    std::vector<float> aiVoiceOnly;
     ds5::VoiceLeveler voiceLevel;
     bool aiTried = false, aiRateWarned = false;
     int aiDbSet = -1;
@@ -2279,7 +2281,6 @@ static int cmdVirtual(const Options& opt) {
     ds5::EffectsLeveler effLevel;
     auto aiReady = [&](unsigned rate) -> bool {
         if (!voicesAiOn || !simSpkOn) return false;
-        if (voicesAiPct <= 0) return rate == 48000;   // solo efectos: no hace falta la IA de voces
         if (!aiTried) {
             aiTried = true;
             const DWORD t0 = GetTickCount();
@@ -2300,6 +2301,11 @@ static int cmdVirtual(const Options& opt) {
                     aiFrameIn.assign(in, in + h);   // la IA podría tocar la entrada
                     deepFilter.process(aiFrameIn.data(), out);
                 });
+                // Solo efectos: la IA solo dice dónde están las voces, para borrarlas de los efectos
+                voiceOnlyFrames.setup(deepFilter.hop(), [&](float* in, float* out) {
+                    aiFrameIn.assign(in, in + deepFilter.hop());
+                    deepFilter.process(aiFrameIn.data(), out);
+                });
                 std::printf(tr("\nVoces con IA: DeepFilterNet listo (cuadros de %u muestras, cargó en %lu ms).\n",
                                "\nAI voices: DeepFilterNet ready (%u-sample frames, loaded in %lu ms).\n"),
                             unsigned(deepFilter.hop()), (unsigned long)(GetTickCount() - t0));
@@ -2309,7 +2315,8 @@ static int cmdVirtual(const Options& opt) {
             }
             std::fflush(stdout);
         }
-        if (!deepFilter.loaded()) return false;
+        // Solo efectos (voces_ia_volumen = 0): andan también sin la IA (pero con algo de voz)
+        if (!deepFilter.loaded()) return voicesAiPct <= 0 && rate == 48000;
         if (aiDbSet != voicesAiDb) {
             aiDbSet = voicesAiDb;
             deepFilter.setAttenuation(float(aiDbSet));
@@ -2367,8 +2374,19 @@ static int cmdVirtual(const Options& opt) {
             LARGE_INTEGER t0, t1;
             QueryPerformanceCounter(&t0);
             if (withVoices) {
+                effSep.setVoice(nullptr);
                 voiceFrames.process(aiMono.data(), n, aiOut);
             } else {
+                // Sin atrasar los efectos: la IA corre al costado y avisa dónde hay voz (con
+                // ~30 ms de atraso, que la "memoria" de VoiceSpectrum cubre)
+                if (deepFilter.loaded() && voiceOnlyFrames.ready()) {
+                    aiVoiceOnly.clear();
+                    voiceOnlyFrames.process(aiMono.data(), n, aiVoiceOnly);
+                    if (!aiVoiceOnly.empty()) voiceSpec.process(aiVoiceOnly.data(), aiVoiceOnly.size());
+                    effSep.setVoice(&voiceSpec.magnitudes());
+                } else {
+                    effSep.setVoice(nullptr);
+                }
                 if (effectsAiPct > 0) effSep.process(aiMono.data(), n, aiEff);
                 else aiEff.assign(n, 0.0f);
                 aiFull.assign(aiMono.begin(), aiMono.end());

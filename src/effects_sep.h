@@ -26,6 +26,28 @@
 
 namespace ds5 {
 
+// FFT de base 2 en el lugar (tw = giros e^(-2*pi*i*k/n), k < n/2)
+inline void fftRadix2(std::vector<std::complex<float>>& a, const std::vector<std::complex<float>>& tw, bool inverse) {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const size_t step = n / len;
+        for (size_t i = 0; i < n; i += len)
+            for (size_t j = 0; j < len / 2; ++j) {
+                std::complex<float> w = tw[j * step];
+                if (inverse) w = std::conj(w);
+                const std::complex<float> u = a[i + j], v = a[i + j + len / 2] * w;
+                a[i + j] = u + v;
+                a[i + j + len / 2] = u - v;
+            }
+    }
+}
+
 class EffectsSeparator {
 public:
     static constexpr size_t kN = 512;        // ventana: 10,7 ms a 48 kHz (menos demora)
@@ -47,6 +69,10 @@ public:
         tw_.resize(kN / 2);
         for (size_t k = 0; k < kN / 2; ++k) tw_[k] = std::polar(1.0f, float(-2.0 * 3.14159265358979 * double(k) / double(kN)));
     }
+
+    // Voces a sacar de los efectos (de VoiceSpectrum): por cada frecuencia, cuánto de lo que
+    // suena es voz. nullptr = no sacar voces.
+    void setVoice(const std::vector<float>* voiceMag) { voice_ = voiceMag; }
 
     // Mono a 48 kHz. Agrega a 'out' exactamente n muestras (la parte "de golpe", 10,7 ms después).
     void process(const float* x, size_t n, std::vector<float>& out) {
@@ -90,7 +116,12 @@ private:
             const float p = tmp_[(b - a) / 2];
             // Máscara suave (Wiener), más estricta con lo sostenido (así no se cuela la música)
             const float p2 = p * p, h2 = 5.0f * h * h;
-            const float m = p2 + h2 > 1e-12f ? p2 / (p2 + h2) : 0.0f;
+            float m = p2 + h2 > 1e-12f ? p2 / (p2 + h2) : 0.0f;
+            // Sin las voces: donde la voz explica casi todo lo que suena, esa frecuencia se apaga
+            if (voice_ && k < voice_->size()) {
+                const float v = (*voice_)[k], m2 = mag_[k] * mag_[k] + 1e-12f;
+                m *= std::max(0.0f, 1.0f - kVoiceBeta * v * v / m2);
+            }
             spec_[k] *= m;
             if (k > 0 && k < kN / 2) spec_[kN - k] = std::conj(spec_[k]);
         }
@@ -100,30 +131,64 @@ private:
         for (size_t i = 0; i < kN; ++i) ola_[i] += spec_[i].real() * win_[i] * s;
     }
 
-    void fft(std::vector<std::complex<float>>& a, bool inverse) {
-        const size_t n = a.size();
-        for (size_t i = 1, j = 0; i < n; ++i) {
-            size_t bit = n >> 1;
-            for (; j & bit; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) std::swap(a[i], a[j]);
-        }
-        for (size_t len = 2; len <= n; len <<= 1) {
-            const size_t step = n / len;
-            for (size_t i = 0; i < n; i += len)
-                for (size_t j = 0; j < len / 2; ++j) {
-                    std::complex<float> w = tw_[j * step];
-                    if (inverse) w = std::conj(w);
-                    const std::complex<float> u = a[i + j], v = a[i + j + len / 2] * w;
-                    a[i + j] = u + v;
-                    a[i + j + len / 2] = u - v;
-                }
-        }
-    }
+    void fft(std::vector<std::complex<float>>& a, bool inverse) { fftRadix2(a, tw_, inverse); }
 
+    static constexpr float kVoiceBeta = 2.5f;   // qué tan a fondo se borra la voz
     std::vector<float> win_, in_, ola_, hist_, mag_, tmp_;
     std::vector<std::complex<float>> spec_, tw_;
     size_t fill_ = kN - kHop, outPos_ = 0, histPos_ = 0, histCount_ = 0;
+    const std::vector<float>* voice_ = nullptr;
+};
+
+// Cuánto suena la voz en cada frecuencia, a partir de las voces que separa la IA. La IA las
+// entrega ~30-40 ms tarde; para no atrasar los efectos, se usa lo último que se sabe y se
+// "sostiene" ~120 ms (una sílaba dura más que eso), así la voz se borra de los efectos sin
+// esperarla. Solo se escapa el arranque de cada frase.
+class VoiceSpectrum {
+public:
+    static constexpr size_t kN = EffectsSeparator::kN, kHop = EffectsSeparator::kHop, kBins = kN / 2 + 1;
+
+    VoiceSpectrum() {
+        win_.resize(kN);
+        for (size_t i = 0; i < kN; ++i) win_[i] = float(std::sqrt(0.5 - 0.5 * std::cos(2.0 * 3.14159265358979 * double(i) / double(kN))));
+        in_.assign(kN, 0.0f);
+        mag_.assign(kBins, 0.0f);
+        spec_.resize(kN);
+        tw_.resize(kN / 2);
+        for (size_t k = 0; k < kN / 2; ++k) tw_[k] = std::polar(1.0f, float(-2.0 * 3.14159265358979 * double(k) / double(kN)));
+    }
+
+    // Voces separadas por la IA (mono, 48 kHz)
+    void process(const float* x, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            in_[fill_++] = x[i];
+            if (fill_ == kN) {
+                frame();
+                std::copy(in_.begin() + kHop, in_.end(), in_.begin());
+                fill_ = kN - kHop;
+            }
+        }
+    }
+
+    const std::vector<float>& magnitudes() const { return mag_; }
+
+private:
+    void frame() {
+        for (size_t i = 0; i < kN; ++i) spec_[i] = std::complex<float>(in_[i] * win_[i], 0.0f);
+        fftRadix2(spec_, tw_, false);
+        for (size_t k = 0; k < kBins; ++k) {
+            // Un poco más ancho (la voz de ahora no está justo en las mismas frecuencias que hace 30 ms)
+            float a = std::abs(spec_[k]);
+            if (k > 0) a = std::max(a, 0.7f * std::abs(spec_[k - 1]));
+            if (k + 1 < kBins) a = std::max(a, 0.7f * std::abs(spec_[k + 1]));
+            mag_[k] = a > mag_[k] ? a : mag_[k] * kRelease;
+        }
+    }
+
+    static constexpr float kRelease = 0.972f;   // ~120 ms (un cuadro cada 2,7 ms)
+    std::vector<float> win_, in_, mag_;
+    std::vector<std::complex<float>> spec_, tw_;
+    size_t fill_ = kN - kHop;
 };
 
 // Volumen de los efectos: relativo al volumen general del juego (no se suben los golpes
