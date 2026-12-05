@@ -1171,21 +1171,32 @@ static int cmdUsbTest(const Options& opt) {
         return 1;
     }
     std::printf(tr("Formato: %s\n\n", "Format: %s\n\n"), out.description().c_str());
-    auto send = [&](uint8_t path, uint8_t r, uint8_t g, uint8_t b) {
+    {
+        bool muted = false;
+        const float v = ds5::endpointVolume(ep, &muted);
+        if (v >= 0) std::printf(tr("Volumen de Windows para el mando: %.0f%%%s\n", "Windows volume for the controller: %.0f%%%s\n"), v * 100.0f,
+                                muted ? tr(" (SILENCIADO: subilo en el mezclador de volumen)", " (MUTED: unmute it in the volume mixer)") : "");
+    }
+    auto send = [&](int kind, uint8_t r, uint8_t g, uint8_t b) {
         uint8_t rep[48];
-        ds5::buildUsbSpeakerReport(rep, path);
-        rep[2] = 0x04;   // valid_flag1: color de la barra de luz
+        if (kind == 1) ds5::buildUsbSpeakerReport(rep, 3);          // como un juego de PS5, sin silencios
+        else if (kind == 2) ds5::buildUsbSpeakerReport(rep, 2);
+        else if (kind == 3) ds5::buildUsbSpeakerReport(rep, 3, false);
+        else { std::memset(rep, 0, sizeof(rep)); rep[0] = 0x02; rep[2] = 0x02; }   // solo sacar silencios
+        rep[2] |= 0x04;   // valid_flag1: color de la barra de luz
         rep[45] = r, rep[46] = g, rep[47] = b;
         return dev.write(rep, sizeof(rep), opt.setOutputReport, 100);
     };
-    struct Step { int phase; uint8_t path; const char* es; const char* en; uint8_t r, g, b; };
+    struct Step { int phase; int kind; const char* es; const char* en; uint8_t r, g, b; };
     const Step steps[] = {
-        {1, 3, "Prueba 1 (luz roja): pitido por el parlante (ruta 3)", "Test 1 (red light): beep on the speaker (path 3)", 0xFF, 0, 0},
-        {2, 2, "Prueba 2 (luz verde): pitido por el parlante (ruta 2)", "Test 2 (green light): beep on the speaker (path 2)", 0, 0xFF, 0},
-        {3, 3, "Prueba 3 (luz azul): golpes de háptica, izquierda y derecha", "Test 3 (blue light): haptic taps, left and right", 0, 0, 0xFF},
+        {1, 1, "Prueba 1 (luz roja): pitido, parlante como en un juego de PS5 y sin silencios", "Test 1 (red light): beep, speaker set like a PS5 game, unmuted", 0xFF, 0, 0},
+        {1, 2, "Prueba 2 (luz verde): pitido, auriculares + parlante", "Test 2 (green light): beep, headphones + speaker", 0, 0xFF, 0},
+        {1, 3, "Prueba 3 (luz amarilla): pitido, parlante sin tocar los silencios", "Test 3 (yellow light): beep, speaker without touching mute", 0xFF, 0xC0, 0},
+        {1, 4, "Prueba 4 (luz blanca): pitido, solo sacando los silencios (lo demás como lo deja Windows)", "Test 4 (white light): beep, only unmuting (the rest as Windows leaves it)", 0xFF, 0xFF, 0xFF},
+        {3, 1, "Prueba 5 (luz azul): golpes de háptica, izquierda y derecha", "Test 5 (blue light): haptic taps, left and right", 0, 0, 0xFF},
     };
     for (const auto& st : steps) {
-        const bool w = send(st.path, st.r, st.g, st.b);
+        const bool w = send(st.kind, st.r, st.g, st.b);
         std::printf("%s%s\n", tr(st.es, st.en), w ? "" : tr(" — NO se pudo mandar el ajuste al mando", " — could NOT send the setting to the controller"));
         std::fflush(stdout);
         phase = st.phase;

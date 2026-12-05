@@ -12,6 +12,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <mmreg.h>
 #include <propidl.h>
 
@@ -194,14 +195,37 @@ private:
 };
 
 // Reporte de salida USB (0x02, 48 bytes) que prende el parlante del mando a todo volumen y
-// deja la háptica en manos del audio (canales 3 y 4). path = selección de salida (bits 4-5
-// del control de audio): 3 = solo el parlante (toma el canal 2), 2 = auriculares + parlante.
-inline void buildUsbSpeakerReport(uint8_t out[48], uint8_t path, uint8_t volume = 0x64) {
+// deja la háptica en manos del audio (canales 3 y 4). Copia lo que mandan los juegos de PS5
+// (02 A0 40 .. .. .. 64 .. 3C): volumen del parlante 0x64 y control de audio 0x3C; además
+// saca el silencio / ahorro de energía del audio (byte 10) y pone la potencia de los motores
+// al máximo (byte 37). path = ruta de salida (bits 4-5 del control de audio): 3 = parlante.
+inline void buildUsbSpeakerReport(uint8_t out[48], uint8_t path, bool unmute = true, uint8_t volume = 0x64) {
     std::memset(out, 0, 48);
     out[0] = 0x02;
-    out[1] = 0x20 | 0x80;               // valid_flag0: volumen del parlante + control de audio
-    out[6] = volume;                    // volumen del parlante
-    out[8] = uint8_t((path & 3) << 4);  // control de audio: ruta de salida
+    out[1] = 0x20 | 0x80;                          // valid_flag0: volumen del parlante + control de audio
+    out[2] = 0x40;                                 // valid_flag1: potencia de los motores (byte 37)
+    out[6] = volume;                               // volumen del parlante
+    out[8] = uint8_t(((path & 3) << 4) | 0x0C);    // control de audio: ruta + cancelación de eco/ruido
+    if (unmute) {
+        out[2] |= 0x02;                            // valid_flag1: silencios / ahorro de energía (byte 10)
+        out[10] = 0x00;                            // nada silenciado, sin ahorro de energía
+    }
+}
+
+// Volumen de Windows de esa salida (0..1) y si está silenciada. -1 si no se pudo leer.
+inline float endpointVolume(const std::wstring& id, bool* muted) {
+    float v = -1;
+    Com<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), en.putVoid()))) return v;
+    Com<IMMDevice> dev;
+    if (FAILED(en->GetDevice(id.c_str(), dev.put()))) return v;
+    Com<IAudioEndpointVolume> vol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, vol.putVoid()))) return v;
+    float s = 0;
+    BOOL m = FALSE;
+    if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&s))) v = s;
+    if (muted && SUCCEEDED(vol->GetMute(&m))) *muted = m != FALSE;
+    return v;
 }
 
 }  // namespace ds5
