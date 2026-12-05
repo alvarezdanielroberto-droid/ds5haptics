@@ -60,6 +60,29 @@ public:
         return found;
     }
 
+    // Todas las salidas de audio que parecen de un DualSense (el real por cable y, en modo ps5,
+    // también el virtual de ds5haptics)
+    static std::vector<std::wstring> findAllControllers() {
+        std::vector<std::wstring> all;
+        Com<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator), en.putVoid()))) return all;
+        Com<IMMDeviceCollection> col;
+        if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, col.put()))) return all;
+        UINT n = 0;
+        col->GetCount(&n);
+        for (UINT i = 0; i < n; ++i) {
+            Com<IMMDevice> dev;
+            if (FAILED(col->Item(i, dev.put()))) continue;
+            std::wstring low = endpointName(dev.get());
+            for (auto& c : low) c = wchar_t(std::towlower(c));
+            if (low.find(L"dualsense") == std::wstring::npos && low.find(L"wireless controller") == std::wstring::npos) continue;
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(dev->GetId(&id)) && id) { all.push_back(id); CoTaskMemFree(id); }
+        }
+        return all;
+    }
+
     // Abre la salida y arranca el hilo que la va llenando. false (y error()) si no se pudo.
     bool start(const std::wstring& id, Fill fill) {
         stop();

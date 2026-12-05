@@ -429,10 +429,8 @@ static bool openDevice(const Options& opt, HidDevice& dev) {
         idx = opt.device;
     } else {
         for (size_t i = 0; i < list.size(); ++i) if (list[i].bluetooth) { idx = int(i); break; }
-        if (idx < 0) {
-            std::printf(tr("Hay un DualSense pero no por Bluetooth (¿está conectado por USB?). Desconectá el cable.\n", "A DualSense is connected, but not over Bluetooth (is it on USB?). Unplug the cable.\n"));
-            return false;
-        }
+        // Sin Bluetooth: el mando por cable (modo por cable: sonido y háptica directo por USB)
+        if (idx < 0) idx = 0;
     }
     {
         int bt = 0;
@@ -444,7 +442,7 @@ static bool openDevice(const Options& opt, HidDevice& dev) {
     std::printf(tr("Usando [%d] %s  VID %04X PID %04X  %s  (in %u / out %u / feat %u bytes)\n", "Using [%d] %s  VID %04X PID %04X  %s  (in %u / out %u / feat %u bytes)\n"),
                 idx, narrow(di.product).c_str(), di.vid, di.pid, di.bluetooth ? "Bluetooth" : "USB",
                 di.inLen, di.outLen, di.featLen);
-    if (!di.bluetooth) std::printf(tr("AVISO: este programa es para Bluetooth; por USB la háptica va por audio.\n", "WARNING: this program is for Bluetooth; over USB, haptics go through audio.\n"));
+    if (!di.bluetooth) std::printf(tr("Mando por cable: el sonido del parlante y la háptica van directo por USB (menos demora).\n", "Wired controller: speaker sound and haptics go straight over USB (lower latency).\n"));
     if (di.outLen && di.outLen < ds5::kHapticsReportSize)
         std::printf(tr("AVISO: el descriptor declara salida de %u bytes (< %zu). El reporte 0x32 podría no aceptarse.\n", "WARNING: the descriptor declares %u-byte output reports (< %zu). Report 0x32 may be rejected.\n"),
                     di.outLen, ds5::kHapticsReportSize);
@@ -464,6 +462,12 @@ static uint8_t dimLight(uint8_t v) { return uint8_t((unsigned(v) * unsigned(g_li
 static void setLightbar(HidDevice& dev, const Options& opt, uint8_t r, uint8_t g, uint8_t b) {
     if (opt.noLightbar) return;
     r = dimLight(r); g = dimLight(g); b = dimLight(b);
+    if (!dev.info().bluetooth) {   // por cable: reporte USB
+        uint8_t u[ds5::kUsbOutSize];
+        ds5::buildLightbarUsbReport(u, r, g, b);
+        dev.write(u, sizeof(u), opt.setOutputReport, 100);
+        return;
+    }
     uint8_t rep[ds5::kMainReportSize];
     ds5::buildLightbarReport(rep, 0, r, g, b, 0x04 /* LED central */);
     if (!dev.write(rep, sizeof(rep), opt.setOutputReport, 100))
@@ -1315,7 +1319,7 @@ static int cmdVirtual(const Options& opt) {
         bool told = false;
         while (!g_stop) {
             bool found = false;
-            for (const auto& d : enumerateDualSense()) found |= d.bluetooth;
+            found = !enumerateDualSense().empty();
             if (found) break;
             if (!told) { std::printf(tr("Esperando a que prendas el DualSense (botón PS)...\n", "Waiting for you to turn on the DualSense (PS button)...\n")); std::fflush(stdout); told = true; }
             Sleep(2000);
@@ -1345,6 +1349,15 @@ static int cmdVirtual(const Options& opt) {
     std::atomic<unsigned> outErrors{0};
     std::atomic<unsigned> outLogged{0};
     std::atomic<bool> btLost{false};
+    std::atomic<bool> wired{!dev.info().bluetooth};   // mando por cable: todo va por USB
+    std::atomic<DWORD> wiredSince{wired ? GetTickCount() : 0};
+    // Salida de audio del mando real por cable. Se anota apenas se la reconoce sin dudas (en
+    // modo ps5 el DualSense virtual también tiene una salida con el mismo nombre)
+    std::wstring usbRealEp;
+    if (wired) {
+        auto eps = ds5::UsbAudioOut::findAllControllers();
+        if (eps.size() == 1) usbRealEp = eps[0];
+    }
     std::mutex logMu;
     std::map<uint8_t, bool> featLogged;
     ds5::VirtualDualSense::Callbacks cb;
@@ -1389,15 +1402,13 @@ static int cmdVirtual(const Options& opt) {
     uint64_t outCounter = 0;
     // own = color propio de la luz según la pantalla (no se descarta)
     auto forwardOutput = [&](const uint8_t* usb, size_t len, bool own = false) -> bool {
-        uint8_t bt[ds5::kMainReportSize];
-        if (!ds5::usbOutputToBt(usb, len, outSeq++, bt)) return false;
+        // Se ajusta sobre una copia en formato USB; después va tal cual (cable) o como 0x31 (Bluetooth)
+        if (len < 2 || usb[0] != 0x02) return false;
+        uint8_t u[ds5::kUsbOutSize] = {};
+        std::memcpy(u, usb, std::min(len, sizeof(u)));
         // Con la luz según la pantalla, los colores que manda el juego (o un mod) no se aplican
-        if (!own && ambientActive && (bt[4] & 0x04)) {
-            bt[4] &= uint8_t(~0x04);
-            uint32_t crc = ds5::crc32_bt(bt, ds5::kMainReportSize - 4);
-            bt[74] = uint8_t(crc); bt[75] = uint8_t(crc >> 8); bt[76] = uint8_t(crc >> 16); bt[77] = uint8_t(crc >> 24);
-        }
-        // valid_flag0 bit 0x80 = el reporte trae el volumen del parlante (byte 6 por USB)
+        if (!own && ambientActive && (u[2] & 0x04)) u[2] &= uint8_t(~0x04);
+        // valid_flag0 bit 0x80 = el reporte trae el volumen del parlante (byte 6)
         if (len > 6 && (usb[1] & 0x80)) {
             int vol = usb[6];
             if (lastGameVolume.exchange(vol) != vol) {
@@ -1405,32 +1416,21 @@ static int cmdVirtual(const Options& opt) {
                 std::printf(tr("\n[diag] El juego fijó el volumen del parlante del mando en %d (0x%02X)%s\n", "\n[diag] The game set the controller speaker volume to %d (0x%02X)%s\n"), vol, vol,
                             profMaxVolume ? tr(" -> forzado al máximo por el perfil", " -> forced to maximum by the profile") : "");
             }
-            if (profMaxVolume && bt[3 + 5] != 0x64) {
-                bt[3 + 5] = 0x64;   // máximo
-                uint32_t crc = ds5::crc32_bt(bt, ds5::kMainReportSize - 4);
-                bt[74] = uint8_t(crc); bt[75] = uint8_t(crc >> 8); bt[76] = uint8_t(crc >> 16); bt[77] = uint8_t(crc >> 24);
-            }
+            if (profMaxVolume) u[6] = 0x64;   // máximo
         }
-        if (opt.stripAudioFlags) {
-            // valid_flag0: quitar selección de háptica y ajustes de volumen/ruta de audio
-            bt[3] &= uint8_t(~(0x02 | 0x10 | 0x20 | 0x40 | 0x80));
-            uint32_t crc = ds5::crc32_bt(bt, ds5::kMainReportSize - 4);
-            bt[74] = uint8_t(crc); bt[75] = uint8_t(crc >> 8); bt[76] = uint8_t(crc >> 16); bt[77] = uint8_t(crc >> 24);
-        }
-        // Brillo de la luz (brillo_luz): valid_flag1 bit 0x04 = el reporte trae color (bytes 45..47 por USB)
-        if (g_lightPct.load() < 100 && (bt[4] & 0x04)) {
-            bt[47] = dimLight(bt[47]); bt[48] = dimLight(bt[48]); bt[49] = dimLight(bt[49]);
-            uint32_t crc = ds5::crc32_bt(bt, ds5::kMainReportSize - 4);
-            bt[74] = uint8_t(crc); bt[75] = uint8_t(crc >> 8); bt[76] = uint8_t(crc >> 16); bt[77] = uint8_t(crc >> 24);
+        // valid_flag0: quitar selección de háptica y ajustes de volumen/ruta de audio
+        if (opt.stripAudioFlags) u[1] &= uint8_t(~(0x02 | 0x10 | 0x20 | 0x40 | 0x80));
+        // Brillo de la luz (brillo_luz): valid_flag1 bit 0x04 = el reporte trae color (bytes 45..47)
+        if (g_lightPct.load() < 100 && (u[2] & 0x04)) {
+            u[45] = dimLight(u[45]); u[46] = dimLight(u[46]); u[47] = dimLight(u[47]);
         }
         // Batería baja: si el juego cambia el LED del micrófono, sigue pulsando igual
-        if (micPulsing && (bt[3 + 1] & 0x01) && bt[3 + 8] != 2) {
-            bt[3 + 8] = 2;
-            uint32_t crc = ds5::crc32_bt(bt, ds5::kMainReportSize - 4);
-            bt[74] = uint8_t(crc); bt[75] = uint8_t(crc >> 8); bt[76] = uint8_t(crc >> 16); bt[77] = uint8_t(crc >> 24);
-        }
+        if (micPulsing && (u[2] & 0x01) && u[9] != 2) u[9] = 2;
         std::shared_lock<std::shared_mutex> lk(devMu);
         if (btLost) return false;
+        if (wired) return dev.write(u, sizeof(u), opt.setOutputReport, 30);
+        uint8_t bt[ds5::kMainReportSize];
+        if (!ds5::usbOutputToBt(u, sizeof(u), outSeq++, bt)) return false;
         return dev.write(bt, sizeof(bt), opt.setOutputReport, 30);
     };
     cb.output = [&](const uint8_t* usb, size_t len) {
@@ -1538,6 +1538,8 @@ static int cmdVirtual(const Options& opt) {
     const bool speakerOn = opt.speaker;
     ds5::SpeakerFifo speakerFifo;
     std::vector<float> sbuf;
+    // Por cable: la háptica también va como audio (canales 3 y 4), a 48 kHz
+    ds5::SpeakerFifo hapFifo48;
 #else
     const bool speakerOn = false;
     if (opt.speaker)
@@ -1563,6 +1565,9 @@ static int cmdVirtual(const Options& opt) {
             hbuf[i * 2]     = f[i * 4 + 2] / 32768.0f * hg;   // canal 3 -> actuador izquierdo
             hbuf[i * 2 + 1] = f[i * 4 + 3] / 32768.0f * hg;   // canal 4 -> actuador derecho
         }
+#ifdef DS5_WITH_OPUS
+        if (wired) { hapFifo48.push(hbuf.data(), n, 3, 1); return; }   // por cable: directo al mando
+#endif
         haptics->feed(hbuf.data(), n, ds5::kAudioRate);
     };
 
@@ -1677,17 +1682,22 @@ static int cmdVirtual(const Options& opt) {
         while (!g_stop) {
             if (btLost) {
                 Sleep(1000);
-                for (const auto& di : enumerateDualSense()) {
-                    if (!di.bluetooth) continue;
+                // Primero por Bluetooth; si no está, por cable (enchufado con el Bluetooth apagado)
+                auto found = enumerateDualSense();
+                std::stable_partition(found.begin(), found.end(), [](const DeviceInfo& d) { return d.bluetooth; });
+                for (const auto& di : found) {
                     std::unique_lock<std::shared_mutex> lk(devMu);
                     dev.close();
                     if (dev.open(di)) {
                         dev.enableFullMode();
+                        wired = !di.bluetooth;
+                        if (wired) wiredSince = GetTickCount();
                         btLost = false;
                         lk.unlock();
                         {
                             std::lock_guard<std::mutex> lg(logMu);
-                            std::printf(tr("\n[diag] Mando Bluetooth reconectado después de %.1f s (%s).\n", "\n[diag] Bluetooth controller reconnected after %.1f s (%s).\n"),
+                            std::printf(tr("\n[diag] Mando reconectado %s después de %.1f s (%s).\n", "\n[diag] Controller reconnected %s after %.1f s (%s).\n"),
+                                        di.bluetooth ? tr("por Bluetooth", "over Bluetooth") : tr("POR CABLE", "BY CABLE"),
                                         (GetTickCount() - lostAt) / 1000.0, narrow(di.instanceId).c_str());
                         }
                         std::string hh = ensureHiddenInHidHide(di.instanceId);
@@ -1701,7 +1711,7 @@ static int cmdVirtual(const Options& opt) {
                         std::printf(tr("[diag] HidHide: %s. Configuración del juego reenviada: %zu reportes.\n", "[diag] HidHide: %s. Game settings re-sent: %zu reports.\n"),
                                     hh.c_str(), replayed);
                         say(kSayOn, 0);
-                        diagLeft = 500;   // contar los tipos de reporte de entrada que llegan
+                        diagLeft = wired ? 0 : 500;   // contar los tipos de reporte de entrada que llegan
                         diagFull = diagSimple = 0;
                     }
                     break;
@@ -1714,8 +1724,9 @@ static int cmdVirtual(const Options& opt) {
                 lostAt = GetTickCount();
                 btLost = true;
                 std::lock_guard<std::mutex> lg(logMu);
-                std::printf(tr("\n[diag] Se perdió la conexión con el mando Bluetooth (%s). "
-                            "Esperando a que vuelva...\n", "\n[diag] Lost the connection to the Bluetooth controller (%s). Waiting for it to come back...\n"), why.c_str());
+                std::printf(tr("\n[diag] Se perdió la conexión con el mando %s (%s). "
+                            "Esperando a que vuelva...\n", "\n[diag] Lost the connection to the %s controller (%s). Waiting for it to come back...\n"),
+                            wired ? tr("por cable", "wired") : "Bluetooth", why.c_str());
                 continue;
             }
             if (n == 0) continue;
@@ -1728,7 +1739,14 @@ static int cmdVirtual(const Options& opt) {
                 }
             }
             uint8_t usb[64];
-            if (ds5::btInputToUsb(buf.data(), size_t(n), usb)) {
+            bool okIn;
+            if (wired) {   // por cable el reporte ya viene en formato USB
+                okIn = buf[0] == 0x01 && n >= 64;
+                if (okIn) std::memcpy(usb, buf.data(), 64);
+            } else {
+                okIn = ds5::btInputToUsb(buf.data(), size_t(n), usb);
+            }
+            if (okIn) {
                 // Gestos: el botón de micrófono muestra las estadísticas (el juego también lo recibe);
                 // agitar el mando cambia de modo (lo resuelve el hilo principal)
                 ds5::Gestures::Events ge = gestures.feed(usb, GetTickCount());
@@ -1771,7 +1789,7 @@ static int cmdVirtual(const Options& opt) {
                     std::fflush(stdout);
                     if (low) say(kSayBattery, battShown.percent);
                 }
-            } else if (buf[0] == 0x01 && GetTickCount() - lastFix > 1000) {
+            } else if (!wired && buf[0] == 0x01 && GetTickCount() - lastFix > 1000) {
                 lastFix = GetTickCount();   // volvió al modo simple: reactivar el completo
                 std::shared_lock<std::shared_mutex> lk(devMu);
                 dev.enableFullMode();
@@ -1831,6 +1849,7 @@ static int cmdVirtual(const Options& opt) {
             return true;
         };
         auto send = [&](const int8_t* chunk, size_t n = 0, bool lite = false) {
+            if (wired) return;   // por cable, el sonido y la háptica van por la salida de audio USB
             if (!n) n = nbytes;
             (void)lite;
             if (ambientActive) {   // pico de este pedazo de háptica, para que la luz lata
@@ -1935,10 +1954,12 @@ static int cmdVirtual(const Options& opt) {
         r[1] = 0x20 | 0x80;   // valid_flag0: volumen del parlante + control de audio
         r[6] = 0x64;          // volumen del parlante: el máximo (como volumen_mando_max)
         r[8] = 0x30;          // control de audio: salida por el parlante del mando
+        std::shared_lock<std::shared_mutex> lk(devMu);
+        if (btLost) return;
+        if (wired) { dev.write(r, sizeof(r), opt.setOutputReport, 30); return; }
         uint8_t bt[ds5::kMainReportSize];
         if (!ds5::usbOutputToBt(r, sizeof(r), outSeq++, bt)) return;
-        std::shared_lock<std::shared_mutex> lk(devMu);
-        if (!btLost) dev.write(bt, sizeof(bt), opt.setOutputReport, 30);
+        dev.write(bt, sizeof(bt), opt.setOutputReport, 30);
     };
     (void)phrase;
     (void)routeSpeaker;
@@ -2318,7 +2339,11 @@ static int cmdVirtual(const Options& opt) {
         simFx.configure(c);
         simSpk.clear();
         simFx.process(f, n, rate, simHap, simSpk);
-        haptics->feed(simHap.data(), n, rate);
+#ifdef DS5_WITH_OPUS
+        if (wired && rate == 48000) hapFifo48.push(simHap.data(), n, 3, 1);   // por cable: directo al mando
+        else
+#endif
+            haptics->feed(simHap.data(), n, rate);
 #ifdef DS5_WITH_OPUS
         // Mismo margen que con un juego de DualSense: con menos, los paquetes de audio que llegan
         // juntos se descartaban y el sonido se entrecortaba
@@ -2428,8 +2453,77 @@ static int cmdVirtual(const Options& opt) {
 
     bool wasImported = false;
     DWORD importedSince = 0;
+#ifdef DS5_WITH_OPUS
+    // Por cable: el parlante (canales 1-2) y la háptica (3-4) salen directo por la placa de
+    // sonido USB del mando, sin Bluetooth ni Opus
+    ds5::UsbAudioOut usbOut;
+    std::vector<float> usbS, usbH;
+    DWORD usbTry = 0;
+    bool usbAmbiguousLogged = false;
+    auto usbFill = [&](float* o, size_t n) {
+        usbS.resize(n * 2);
+        usbH.resize(n * 2);
+        const size_t got = speakerFifo.popFrames(usbS.data(), n);
+        if (got < n && aiFeeding) ++aiShort;
+        hapFifo48.popFrames(usbH.data(), n);
+        voiceQ.mixInto(usbS.data(), n);
+        float pk = 0;
+        for (size_t i = 0; i < n; ++i) {
+            o[i * 4] = usbS[i * 2];
+            o[i * 4 + 1] = usbS[i * 2 + 1];
+            o[i * 4 + 2] = usbH[i * 2];
+            o[i * 4 + 3] = usbH[i * 2 + 1];
+            pk = std::max(pk, std::max(std::fabs(usbH[i * 2]), std::fabs(usbH[i * 2 + 1])));
+        }
+        if (ambientActive) {   // para que la luz lata con la háptica
+            float cur = lightPulse.load();
+            while (pk > cur && !lightPulse.compare_exchange_weak(cur, pk)) {}
+        }
+    };
+    auto manageUsbAudio = [&] {
+        const bool want = wired && !btLost;
+        if (!want) {
+            if (usbOut.running()) {
+                usbOut.stop();
+                std::lock_guard<std::mutex> lg(logMu);
+                std::printf(tr("\nCable: se cerró la salida de audio del mando.\n", "\nCable: the controller's audio output was closed.\n"));
+            }
+            return;
+        }
+        if (usbOut.running() || GetTickCount() - usbTry < 2000) return;
+        usbTry = GetTickCount();
+        auto eps = ds5::UsbAudioOut::findAllControllers();
+        std::wstring ep;
+        for (const auto& e : eps) if (e == usbRealEp) ep = e;
+        if (ep.empty() && eps.size() == 1 && padMode != ds5::kModePs5) ep = eps[0];
+        if (ep.empty()) {
+            if (eps.size() > 1 && !usbAmbiguousLogged) {
+                usbAmbiguousLogged = true;
+                std::lock_guard<std::mutex> lg(logMu);
+                std::printf(tr("\nCable: hay %zu salidas de audio de DualSense y no sé cuál es la del mando real. "
+                               "Se va a resolver sola cuando un juego pase a modo xbox o ps4.\n",
+                               "\nCable: there are %zu DualSense audio outputs and I can't tell which one is the real controller. "
+                               "It will sort itself out when a game switches to xbox or ps4 mode.\n"), eps.size());
+            }
+            return;
+        }
+        usbRealEp = ep;
+        if (!usbOut.start(ep, usbFill)) {
+            std::lock_guard<std::mutex> lg(logMu);
+            std::printf(tr("\nCable: no se pudo abrir la salida de audio del mando: %s\n", "\nCable: could not open the controller's audio output: %s\n"), usbOut.error().c_str());
+            return;
+        }
+        routeSpeaker();   // volumen y salida del parlante (si no, el mando no lo hace sonar)
+        std::lock_guard<std::mutex> lg(logMu);
+        std::printf(tr("\nCable: sonido del parlante y háptica directo por USB (%s).\n", "\nCable: speaker sound and haptics straight over USB (%s).\n"), usbOut.description().c_str());
+        std::fflush(stdout);
+    };
+#endif
     while (!g_stop) {
         Sleep(500);
+#ifdef DS5_WITH_OPUS
+        manageUsbAudio();
+#endif
         // Agitar el mando: siguiente modo (xbox -> ps4 -> ps5 -> xbox), anotado en el perfil del juego
         if (shakeRequests.exchange(0) && shakeOn && opt.mode < 0) {
             const int cur = padMode;
@@ -2471,7 +2565,8 @@ static int cmdVirtual(const Options& opt) {
             }
         }
         if (tick % 4 == 2 && restoreAudioOn) {
-            bool watching = importedSince && GetTickCount() - importedSince < 60000;
+            bool watching = (importedSince && GetTickCount() - importedSince < 60000) ||
+                            (wired && GetTickCount() - wiredSince < 60000);   // al enchufar el cable
             std::wstring done = audioGuard.poll(watching);
             if (!done.empty())
                 std::printf(tr("\nWindows había elegido al mando como dispositivo de audio: vuelvo a %s.\n", "\nWindows had picked the controller as an audio device: switching back to %s.\n"),

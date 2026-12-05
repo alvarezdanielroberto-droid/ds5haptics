@@ -139,6 +139,16 @@ public:
         buf_.erase(buf_.begin(), buf_.begin() + n);
         return n == need;
     }
+    // Saca hasta 'frames' frames (para la salida por cable); completa con silencio.
+    // Devuelve cuántos había.
+    size_t popFrames(float* out, size_t frames) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t n = std::min(frames * 2, buf_.size());
+        std::copy(buf_.begin(), buf_.begin() + n, out);
+        std::fill(out + n, out + frames * 2, 0.0f);
+        buf_.erase(buf_.begin(), buf_.begin() + n);
+        return n / 2;
+    }
     void clear() { std::lock_guard<std::mutex> lk(mu_); buf_.clear(); }
     unsigned drops() const { return drops_; }
     // Sonido esperando en la cola, en frames (para medir la demora)
