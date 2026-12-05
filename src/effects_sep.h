@@ -8,11 +8,11 @@
 // zumbidos), para mandarlos al parlante del mando junto con las voces de la IA (portable).
 //
 // Cómo: separación armónica/percusiva (HPSS, Fitzgerald 2010) en tiempo real. El sonido se
-// pasa a frecuencias en ventanas de 21 ms cada 5 ms; en cada frecuencia se compara el momento
-// actual con la mediana de los últimos ~100 ms:
+// pasa a frecuencias en ventanas de 10,7 ms cada 2,7 ms; en cada frecuencia se compara el
+// momento actual con la mediana de los últimos ~150 ms:
 //   - lo que ya venía sonando igual (una nota, un acorde, un colchón de música) es "armónico";
 //   - lo que aparece de golpe en muchas frecuencias a la vez (un golpe, un paso) es "percusivo".
-// Solo pasa lo percusivo. Mira solo hacia atrás: no agrega espera (solo los 21 ms de la ventana).
+// Solo pasa lo percusivo. Mira solo hacia atrás: no agrega espera (solo los 10,7 ms de la ventana).
 //
 // Límite: la batería de la música también es percusiva, así que puede pasar bajita.
 #pragma once
@@ -28,11 +28,11 @@ namespace ds5 {
 
 class EffectsSeparator {
 public:
-    static constexpr size_t kN = 1024;       // ventana: 21 ms a 48 kHz
-    static constexpr size_t kHop = 256;      // 5,3 ms
+    static constexpr size_t kN = 512;        // ventana: 10,7 ms a 48 kHz (menos demora)
+    static constexpr size_t kHop = 128;      // 2,7 ms
     static constexpr size_t kBins = kN / 2 + 1;
-    static constexpr size_t kTime = 19;      // historia para lo "sostenido": ~100 ms
-    static constexpr size_t kFreq = 17;      // vecinos en frecuencia para lo "de golpe"
+    static constexpr size_t kTime = 57;      // historia para lo "sostenido": ~150 ms
+    static constexpr size_t kFreq = 9;       // vecinos en frecuencia para lo "de golpe"
 
     EffectsSeparator() {
         win_.resize(kN);
@@ -48,7 +48,7 @@ public:
         for (size_t k = 0; k < kN / 2; ++k) tw_[k] = std::polar(1.0f, float(-2.0 * 3.14159265358979 * double(k) / double(kN)));
     }
 
-    // Mono a 48 kHz. Agrega a 'out' exactamente n muestras (la parte "de golpe", 21 ms después).
+    // Mono a 48 kHz. Agrega a 'out' exactamente n muestras (la parte "de golpe", 10,7 ms después).
     void process(const float* x, size_t n, std::vector<float>& out) {
         for (size_t i = 0; i < n; ++i) {
             in_[fill_++] = x[i];
@@ -89,7 +89,7 @@ private:
             std::nth_element(tmp_.begin(), tmp_.begin() + (b - a) / 2, tmp_.begin() + (b - a));
             const float p = tmp_[(b - a) / 2];
             // Máscara suave (Wiener), más estricta con lo sostenido (así no se cuela la música)
-            const float p2 = p * p, h2 = 3.0f * h * h;
+            const float p2 = p * p, h2 = 5.0f * h * h;
             const float m = p2 + h2 > 1e-12f ? p2 / (p2 + h2) : 0.0f;
             spec_[k] *= m;
             if (k > 0 && k < kN / 2) spec_[kN - k] = std::conj(spec_[k]);
@@ -127,11 +127,11 @@ private:
 };
 
 // Volumen de los efectos: relativo al volumen general del juego (no se suben los golpes
-// chiquitos que quedan de la música), banda 120 Hz - 9 kHz, con compuerta suave.
+// chiquitos que quedan de la música), banda 250 Hz - 9 kHz, con compuerta suave.
 class EffectsLeveler {
 public:
     EffectsLeveler() {
-        hp_.highpass(48000.0f, 120.0f);
+        hp_.highpass(48000.0f, 250.0f);   // el parlante no da graves: así no pasan los bajos de la música
         lp_.lowpass(48000.0f, 9000.0f);
     }
     void setGain(float g) { gain_ = g; }
@@ -156,7 +156,7 @@ private:
     static constexpr float kTarget = 0.35f;
     static constexpr float kRefMin = 0.02f;       // amplificación máxima ~17x
     static constexpr float kFloor = 0.002f;
-    static constexpr float kRatio = 0.12f;        // el golpe tiene que ser >12 % del nivel general
+    static constexpr float kRatio = 0.16f;        // el golpe tiene que ser >16 % del nivel general
     static constexpr float kAvg = 0.0007f;        // ~30 ms
     static constexpr float kAtk = 0.00007f;       // ~0,3 s
     static constexpr float kRel = 0.999993f;      // ~3 s

@@ -151,8 +151,26 @@ private:
             isFloat = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(wfx)->SubFormat.Data1 == 3;
         REFERENCE_TIME defPeriod = 0, minPeriod = 0;
         client->GetDevicePeriod(&defPeriod, &minPeriod);
-        // Búfer de 2 períodos del motor de audio (en general 2 x 10 ms), con aviso por evento
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, wfx, nullptr);
+        // Período corto (Windows 10+, IAudioClient3): el motor de audio de Windows trabaja de a
+        // ~3 ms en vez de 10 ms para esta salida. Si no se puede, el modo compartido de siempre.
+        bool lowLat = false;
+        {
+            Com<IAudioClient3> c3;
+            if (SUCCEEDED(client->QueryInterface(__uuidof(IAudioClient3), c3.putVoid())) && c3) {
+                UINT32 defF = 0, fundF = 0, minF = 0, maxF = 0;
+                if (SUCCEEDED(c3->GetSharedModeEnginePeriod(wfx, &defF, &fundF, &minF, &maxF)) && fundF && minF && minF < defF) {
+                    UINT32 want = std::max<UINT32>(minF, rate * 3 / 1000);   // al menos 3 ms
+                    want = (want + fundF - 1) / fundF * fundF;
+                    want = std::min(want, defF);
+                    if (SUCCEEDED(c3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, want, wfx, nullptr))) {
+                        lowLat = true;
+                        defPeriod = REFERENCE_TIME(double(want) * 1e7 / double(rate));
+                    }
+                }
+            }
+        }
+        // Si no: búfer de 2 períodos del motor de audio (en general 2 x 10 ms), con aviso por evento
+        hr = lowLat ? S_OK : client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, wfx, nullptr);
         CoTaskMemFree(wfx);
         if (FAILED(hr)) return fail("Initialize", hr);
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -165,9 +183,9 @@ private:
         latencyMs_ = double(lat) / 10000.0 + double(defPeriod) / 10000.0;
         {
             char b[200];
-            std::snprintf(b, sizeof(b), "%u Hz, %u canales, %s; búfer %u frames (%.1f ms), período %.1f ms (mín. %.1f), demora ~%.0f ms",
+            std::snprintf(b, sizeof(b), "%u Hz, %u canales, %s; búfer %u frames (%.1f ms), período %.1f ms%s, demora ~%.0f ms",
                           rate, ch, isFloat ? "float" : (std::to_string(bits) + " bits").c_str(), bufFrames,
-                          bufFrames * 1000.0 / rate, defPeriod / 10000.0, minPeriod / 10000.0, latencyMs_);
+                          bufFrames * 1000.0 / rate, defPeriod / 10000.0, lowLat ? " (corto)" : "", latencyMs_);
             desc_ = b;
         }
         if (rate != 48000 || ch < 4 || (!isFloat && bits != 16 && bits != 32)) {

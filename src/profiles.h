@@ -83,6 +83,7 @@ struct ProfileSet {
     bool dsxMods = true;        // experimental: recibir los mods hechos para DSX (UDP 6969)
     bool voicesAi = false;      // experimental: el parlante saca solo las voces, separadas con IA
     int voicesAiDb = 100;       // cuánto (dB) baja la IA lo que no es voz (100 = todo)
+    int voicesAiPct = 100;      // con voces_ia: volumen de las voces (0 = solo efectos, menos demora)
     int effectsAiPct = 60;      // con voces_ia: volumen de los golpes/efectos (0 = solo voces)
     // Háptica simulada con paquetes 0x32 (solo háptica). Probado: si antes el mando recibió
     // paquetes 0x36 (con audio, por ejemplo un aviso hablado), deja de hacer caso a los 0x32
@@ -231,6 +232,8 @@ struct ProfileSet {
                 if (inGeneral) ps.micButtonStats = parseBool(val);
             } else if (key == "voces_ia" || key == "ai_voices") {
                 if (inGeneral) ps.voicesAi = parseBool(val);
+            } else if (key == "voces_ia_volumen" || key == "ai_voices_volume") {
+                if (inGeneral) ps.voicesAiPct = std::clamp(std::atoi(val.c_str()), 0, 200);
             } else if (key == "efectos_ia" || key == "ai_effects") {
                 if (inGeneral) ps.effectsAiPct = std::clamp(std::atoi(val.c_str()), 0, 200);
             } else if (key == "voces_ia_db" || key == "ai_voices_db") {
@@ -335,6 +338,8 @@ static const char* const kDefaultIniEs =
     "#        voces mas naturales, pasa algo de fondo).\r\n"
     "# efectos_ia = 0 a 200: con voces_ia, volumen (%) de los efectos (pisadas, golpes, disparos)\r\n"
     "#        que suenan junto a las voces, sin la musica sostenida (0 = solo voces).\r\n"
+    "# voces_ia_volumen = 0 a 200: con voces_ia, volumen (%) de las voces (0 = solo efectos:\r\n"
+    "#        no usa la IA de voces y el sonido llega unos 40 ms antes).\r\n"
     "# modo_automatico = xbox / ps4: a que modo pasan esos juegos (ps4 = iconos de PlayStation\r\n"
     "#        en los juegos que admiten el mando de PS4). Solo en [general].\r\n"
     "# voz = si/no: avisos hablados por el parlante del mando (modo, bateria baja).\r\n"
@@ -370,6 +375,7 @@ static const char* const kDefaultIniEs =
     "voces_ia = no\r\n"
     "voces_ia_db = 100\r\n"
     "efectos_ia = 60\r\n"
+    "voces_ia_volumen = 100\r\n"
     "idioma = auto\r\n"
     "\r\n"
     "# Un perfil por juego: entre corchetes, parte del nombre del .exe del juego.\r\n"
@@ -425,6 +431,8 @@ static const char* const kDefaultIniEn =
     "#        30-40 = more natural voices, some background gets through).\r\n"
     "# ai_effects = 0 to 200: with ai_voices, volume (%) of the effects (footsteps, hits, shots)\r\n"
     "#        played along with the voices, without sustained music (0 = voices only).\r\n"
+    "# ai_voices_volume = 0 to 200: with ai_voices, volume (%) of the voices (0 = effects only:\r\n"
+    "#        the voice AI is not used and the sound arrives about 40 ms earlier).\r\n"
     "# auto_mode = xbox / ps4: which mode those games switch to (ps4 = PlayStation icons in\r\n"
     "#        games that support the PS4 controller). Only in [general].\r\n"
     "# voice = yes/no: spoken notices through the controller speaker (mode, low battery).\r\n"
@@ -460,6 +468,7 @@ static const char* const kDefaultIniEn =
     "ai_voices = no\r\n"
     "ai_voices_db = 100\r\n"
     "ai_effects = 60\r\n"
+    "ai_voices_volume = 100\r\n"
     "language = auto\r\n"
     "\r\n"
     "# One profile per game: in brackets, part of the game's .exe name.\r\n"
@@ -577,7 +586,8 @@ static const char* const kIniUpgradeBlock7 =
     "[general]\r\n"
     "voces_ia = no\r\n"
     "voces_ia_db = 100\r\n"
-    "efectos_ia = 60\r\n";
+    "efectos_ia = 60\r\n"
+    "voces_ia_volumen = 100\r\n";
 
 // Octava actualización (experimental): efectos junto a las voces de la IA
 static const char* const kIniUpgradeBlock8 =
@@ -587,7 +597,16 @@ static const char* const kIniUpgradeBlock8 =
     "#        disparos) que suenan junto a las voces, sin la musica sostenida (0 = solo voces).\r\n"
     "# voces_ia_db = 6 a 100: cuanto baja la IA lo que no es voz (100 = nada de musica).\r\n"
     "[general]\r\n"
-    "efectos_ia = 60\r\n";
+    "efectos_ia = 60\r\n"
+    "voces_ia_volumen = 100\r\n";
+
+// Novena actualización (experimental): volumen de las voces de la IA (0 = solo efectos)
+static const char* const kIniUpgradeBlock9 =
+    "\r\n"
+    "# voces_ia_volumen = 0 a 200: con voces_ia, volumen (%) de las voces. Con 0 suenan solo\r\n"
+    "#        los efectos (pisadas, golpes, disparos): no usa la IA de voces y llegan antes.\r\n"
+    "[general]\r\n"
+    "voces_ia_volumen = 100\r\n";
 
 // Modo elegido agitando el mando: se anota en el perfil del juego. 'section' es el nombre
 // del perfil que ya coincide con el juego (si hay) o el del .exe; la sección repetida se
